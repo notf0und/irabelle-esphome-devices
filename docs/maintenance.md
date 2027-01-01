@@ -29,11 +29,11 @@ docs/                      user-facing guides
    | smarthome path | repo path |
    |----------------|-----------|
    | `waveshare-amoled-216.yaml` | `devices/waveshare-amoled-216/waveshare-amoled-216.yaml` |
-   | `waveshare-advanced-audio.yaml` | `devices/waveshare-amoled-216/advanced-audio.yaml` |
+   | `packages/devices/waveshare/waveshare-advanced-audio.yaml` | `devices/waveshare-amoled-216/advanced-audio.yaml` |
    | `apps/` | `devices/waveshare-amoled-216/apps/` |
    | `packages/common/*.yaml` | `packages/common/` |
    | `packages/devices/waveshare/` | `packages/devices/waveshare/` |
-   | `custom_components/{axp2101,waveshare_duplex_audio,lvgl_screenshot,stream_microphone,sh_radio,resampler}` | `components/` |
+   | `custom_components/{axp2101,waveshare_duplex_audio,lvgl_screenshot,stream_microphone,sh_radio,resampler,live_captions,spi_bounce}` | `components/` |
    | `sounds/nabu/` | `devices/waveshare-amoled-216/sounds/` |
    | `partitions.csv`, `srmodels.bin`, `scripts/` | `devices/waveshare-amoled-216/` |
 
@@ -138,7 +138,7 @@ packages:
   device: !include ../../irabelle-esphome-devices/devices/waveshare-amoled-216/waveshare-amoled-216.yaml
 external_components:
   - source: {type: local, path: ../../irabelle-esphome-devices/components}
-    components: [axp2101, waveshare_duplex_audio, lvgl_screenshot, stream_microphone, sh_radio, resampler]
+    components: [axp2101, waveshare_duplex_audio, lvgl_screenshot, stream_microphone, sh_radio, resampler, live_captions, spi_bounce]
 ```
 
 Switch back to `github://…@main` (or a tag) before you call it released.

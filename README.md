@@ -125,16 +125,18 @@ apps, settings, internet radio).
 
 Audio pipeline highlights:
 
-- ESP-SR AFE fed `"MR"` (microphone + hardware AEC reference) with NSNet2
-  noise suppression served from a dedicated 2 MB `model` flash partition.
+- ESP-SR AFE fed `"MR"` (microphone + hardware AEC reference). NSNet2 noise
+  suppression is available from a dedicated 2 MB `model` flash partition, but off
+  by default: it clipped words and hurt speech recognition.
 - `fd` AEC profile with aggressive NLP; `vc` is refused because it crashes
   ESP-SR on this hardware.
 - Energy barge-in on the echo-cancelled output, so you can talk over an answer
   to stop it.
-- Post-AEC gain and NLP settings persist across reboots (`AEC Gain` 8.0,
+- Post-AEC gain and NLP settings persist across reboots (`AEC Gain` 3.5,
   aggressive NLP by default).
 
 Extra features documented in [its guide](docs/waveshare-amoled-216.md):
+live captions with the spoken word highlighted,
 internet radio app, microphone streaming to a TCP host, LVGL screenshot
 endpoint (`http://<ip>:8080/screenshot`), battery band automation, and the
 optional AEC/AFE tuning entity package.

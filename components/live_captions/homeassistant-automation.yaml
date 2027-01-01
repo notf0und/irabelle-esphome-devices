@@ -1,0 +1,58 @@
+# Home Assistant automation used by live_captions.h. Lives in
+# config/homeassistant/automations.yaml; this is the reference copy.
+- id: waveshare_live_captions
+  alias: Waveshare live captions
+  description: Relays live text to the Waveshare screen. voicebm/live = what the user
+    is saying (with the speaker's name), tts/captions = what the assistant is saying
+    (phrase and word timings). Display logic is in esphome custom_components/live_captions.
+  mode: queued
+  max: 50
+  max_exceeded: silent
+  trace:
+    stored_traces: 1
+  triggers:
+  - trigger: mqtt
+    topic: voicebm/live
+    id: request
+  - trigger: mqtt
+    topic: tts/captions
+    id: reply
+  - trigger: event
+    event_type: esphome.waveshare_reply_text
+    id: saved_reply
+  conditions:
+  - condition: template
+    value_template: '{{ trigger.payload_json is defined or trigger.event is defined }}'
+  actions:
+  # data is one template on purpose: rendered field by field, a text such as
+  # "1, 2, 3" would be turned into a list.
+  - choose:
+    - conditions:
+      - condition: trigger
+        id: request
+      sequence:
+      - action: esphome.waveshare_amoled_216_live_request
+        continue_on_error: true
+        data: >-
+          {% set p = trigger.payload_json %}
+          {{ {'request_id': p.id, 'speaker_name': p.speaker, 'transcript': p.text,
+              'is_final': p.final} }}
+    - conditions:
+      - condition: trigger
+        id: reply
+      sequence:
+      - action: esphome.waveshare_amoled_216_reply_caption
+        continue_on_error: true
+        data: >-
+          {% set p = trigger.payload_json %}
+          {{ {'session': p.session, 'index': p.index, 'start_ms': p.start_ms,
+              'phrase': p.text, 'word_times': p.words} }}
+    # The reply is audio Home Assistant saved earlier: ask the TTS server to time it.
+    - conditions:
+      - condition: trigger
+        id: saved_reply
+      sequence:
+      - action: mqtt.publish
+        data:
+          topic: tts/captions/request
+          payload: '{{ {"text": trigger.event.data.text} | to_json }}'

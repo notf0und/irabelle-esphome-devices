@@ -6,16 +6,19 @@
 
 #include "esphome/components/microphone/microphone.h"
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <freertos/ringbuf.h>
 
 #include <atomic>
 #include <cstring>
 #include <cmath>
 #include <string>
 #include <esp_aec.h>
+#include "esp_afe_sr_iface.h"
 
 namespace esphome {
 namespace waveshare_duplex_audio {
@@ -112,9 +115,15 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
   //   ns  = NSNet neural noise suppression (needs models)
   //   agc = AFE automatic gain control, targets about -3 dBFS (esp-sr default);
   //         with AGC on keep the post "AEC Gain" near 1.0 or the output clips.
-  void set_afe_ns(bool enabled);
+  enum AfeNsMode { AFE_NS_OFF = 0, AFE_NS_WEBRTC = 1, AFE_NS_NSNET = 2 };
+  static const char *afe_ns_name(int mode) {
+    return mode == AFE_NS_WEBRTC ? "webrtc" : (mode == AFE_NS_NSNET ? "nsnet" : "off");
+  }
+  void set_afe_ns_mode(int mode);
+  // Back-compat with the old on/off select: "on" meant NSNet2.
+  void set_afe_ns(bool enabled) { this->set_afe_ns_mode(enabled ? AFE_NS_NSNET : AFE_NS_OFF); }
   void set_afe_agc(bool enabled);
-  bool get_afe_ns() const { return this->afe_ns_.load(); }
+  int get_afe_ns_mode() const { return this->afe_ns_.load(); }
   bool get_afe_agc() const { return this->afe_agc_.load(); }
 
   // Energy-based barge-in. The AFE output is the echo-cancelled signal, so while
@@ -126,6 +135,22 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
   void set_barge_in_level(float level);
   float get_barge_in_level() const { return this->barge_in_level_.load(); }
   uint32_t get_speech_events() const { return this->speech_events_.load(); }
+
+  // Debug tap: while enabled the mic task hands two raw (decimated) TDM slots
+  // as interleaved int16 stereo @ voice rate to the tap callbacks (the yaml
+  // forwards them to a second stream_microphone). 0 = off, 1 = MIC1+REF,
+  // 2 = MIC2+REF, 3 = MIC1+MIC2. Diagnostics only — the voice path is untouched,
+  // and chunks are skipped while internal RAM is low.
+  void set_debug_tap(int mode) { this->debug_tap_.store(mode); }
+  void add_tap_callback(std::function<void(const std::vector<uint8_t> &)> &&cb) {
+    this->tap_callbacks_.add(std::move(cb));
+  }
+
+  // Per-task CPU usage log (every 10 s while enabled).
+  void set_cpu_stats(bool enabled) { this->cpu_stats_.store(enabled); }
+
+  // Double-talk test injection level (active-speech RMS in raw ADC units, 0 = off).
+  void set_inject_level(float level) { this->inject_level_.store(level); }
 
   // Dual-mic AEC staging. RX slot map (ES7210 TDM order, see parent):
   //   slot 0 = MIC1 (board mic), slot 2 = MIC2 (second board mic),
@@ -184,6 +209,53 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
 
     // ESP-SR AFE processing (runs until frontend/config changes)
     void process_with_afe_();
+    // I2S capture task + PSRAM ring (decouples DMA draining from processing).
+    static void capture_task(void *param);
+    size_t read_capture_(void *dst, size_t bytes, TickType_t timeout);
+    RingbufHandle_t cap_ring_{nullptr};
+
+    // AFE fetch task (Espressif's documented feed/fetch split).
+    static void afe_fetch_task(void *param);
+    const esp_afe_sr_iface_t *fetch_iface_{nullptr};
+    esp_afe_sr_data_t *fetch_afe_{nullptr};
+    bool fetch_hw_ref_{true};
+    std::atomic<bool> fetch_run_{false};
+    SemaphoreHandle_t fetch_done_{nullptr};
+    TaskHandle_t fetch_task_{nullptr};
+
+    // Automatic AFE -> esp_aec fallback with a periodic retry (see mic_task).
+    void fall_back_to_aec_();
+    std::atomic<bool> afe_auto_fallback_{false};
+    uint32_t afe_fallback_ms_{0};
+
+    // Slots that need the full anti-alias FIR: MIC1 and REF always, MIC2 only
+    // when a mic mode or the debug tap actually uses it; MIC4 never.
+    uint32_t fir_mask_() const {
+      uint32_t m = (1u << WaveshareDuplexAudio::RX_SLOT_MIC1) | (1u << WaveshareDuplexAudio::RX_SLOT_REF);
+      const int mode = this->mic_mode_.load();
+      const int tap = this->debug_tap_.load();
+      if (mode != MIC_MODE_MIC1 || tap == 2 || tap == 3) m |= 1u << WaveshareDuplexAudio::RX_SLOT_MIC2;
+      return m;
+    }
+
+    void log_cpu_stats_();
+    std::atomic<bool> cpu_stats_{false};
+
+    // Double-talk test injection (mic task only).
+    void inject_test_speech_(int16_t *frames, size_t n_frames);
+    std::atomic<float> inject_level_{0.0f};
+    uint64_t inject_clock_{0};
+    int inject_pos_{-1};
+    int inject_clip_{0};
+    uint32_t inject_count_{0};
+
+    // Debug tap sender (mic task only).
+    void send_tap_(const int16_t *frames, size_t n_frames);
+    std::atomic<int> debug_tap_{0};
+    CallbackManager<void(const std::vector<uint8_t> &)> tap_callbacks_;
+    bool tap_active_{false};
+    uint32_t tap_skipped_{0};
+    uint32_t tap_sent_{0};
 
     WaveshareDuplexAudio *parent_{nullptr};
     uint32_t output_sample_rate_{WaveshareDuplexAudio::VOICE_SAMPLE_RATE};
@@ -201,7 +273,8 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
     std::atomic<int> ref_source_{REF_SOURCE_HW};
     std::atomic<int> audio_frontend_{FRONTEND_AFE};
     std::atomic<int> afe_kind_{AFE_KIND_FD};
-    std::atomic<bool> afe_ns_{true};
+    // NS mode (AfeNsMode). Off by default: NSNet2 hard-gates and wrecks STT audio.
+    std::atomic<int> afe_ns_{AFE_NS_OFF};
     std::atomic<bool> afe_agc_{false};
     std::atomic<float> barge_in_level_{200.0f};
     std::atomic<uint32_t> speech_events_{0};

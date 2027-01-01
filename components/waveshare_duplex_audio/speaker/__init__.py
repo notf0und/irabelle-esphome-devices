@@ -22,7 +22,7 @@ except ImportError:
 from .. import waveshare_duplex_audio_ns, WaveshareDuplexAudio
 
 DEPENDENCIES = ["waveshare_duplex_audio"]
-AUTO_LOAD = ["speaker"]
+AUTO_LOAD = ["speaker", "ring_buffer"]
 
 CONF_WAVESHARE_DUPLEX_AUDIO_ID = "waveshare_duplex_audio_id"
 CONF_BUFFER_DURATION = "buffer_duration"

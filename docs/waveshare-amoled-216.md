@@ -23,9 +23,11 @@ Entities you get in Home Assistant (beyond the standard diagnostics):
 | `assist_satellite.*_assist_satellite` | the voice assistant satellite |
 | `switch.*_wake_word` / `binary_sensor.*_wake_word_listening` | wake word on/off and "is it listening" |
 | `select.*_wake_word` | wake word model/phrase selection |
+| `number.*_stop_word_cutoff` | how easily "stop" is recognised (lower = more easily) |
 | `number.*_mic_analog_gain` | ES7210 analog PGA (input level) |
 | `light.*_display_brightness` | backlight |
 | `sensor.*_battery_level` / `_battery_voltage` / `switch.*_charging_enabled` | battery and charging |
+| `sensor.*_last_reply_stall` | when a spoken reply last went silent halfway, with the Wi-Fi and memory state |
 | `button.*` | restart, shutdown, power off, calibrate IMU, factory reset |
 
 The LVGL framebuffer is also served as a JPEG on `http://<device-ip>:8080/screenshot`.
@@ -127,8 +129,10 @@ Only redo the USB flash if the partition table or the model version changes
 
 ## Tuning the audio front-end
 
-The device ships with the tuned defaults (AEC gain 8.0, NLP aggressive, `fd`
-canceller, hardware reference, barge-in threshold 200 with a 2.5 s guard).
+The device ships with the tuned defaults (AEC gain 3.5, NLP aggressive, `fd`
+canceller, hardware reference, noise suppression off, barge-in threshold 200 with
+a 2.5 s guard). The AEC gain is remembered on the device, so a board that ran an
+older version keeps its old value until you change it.
 Everything is readable/writable from Home Assistant if you include the extra
 package — add this line under `packages:` in your config:
 
@@ -136,10 +140,10 @@ package — add this line under `packages:` in your config:
   advanced_audio: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/advanced-audio.yaml@main
 ```
 
-That exposes 30 entities:
+That exposes:
 
 - `AEC Gain`, `AEC NLP Level`, `AEC Mode`, `AEC Filter Length`, `AEC Ref Source`,
-  `AFE Type`, `AFE NS`, `AFE AGC`, `Barge-in Level`, `Chunk Interval`
+  `AFE Type`, `AFE NS`, `AFE AGC`, `Barge-in Level`
 - diagnostics: `AEC In/Out RMS`, `AEC Suppress dB`, `AEC Ref Fill`,
   `Mic Ch0..3 RMS`, `Mic RX Frames/Empty`, `Mic TDM Mode`, `AFE Models`,
   `AFE Type Active`, `Audio Frontend Active`
@@ -148,7 +152,33 @@ That exposes 30 entities:
 
 `AFE Type = vc` is refused on purpose: it crashes ESP-SR on this hardware.
 
+The device package itself has the tools used for that tuning, all off by default:
+`Mic Debug Tap` (raw microphone + reference over UDP, port 5007), `CPU Stats Log`,
+and `Stop Word Test` with `Test Inject Level`, which mixes a synthetic "Stop." into
+the microphone signal to check that it is still heard over the speaker.
+
 ## Optional extras
+
+### Live captions
+
+The screen shows at most two rows: what you are saying, as you say it, and then the
+reply, with the word being spoken highlighted. It works without any setup, but then
+your words appear only when you have finished and the reply follows an estimated
+pace. For the full version Home Assistant has to relay two MQTT topics:
+
+- `voicebm/live`: what is being said, and by whom. From VoiceBM in
+  [irabelle-stack](https://github.com/notf0und/irabelle-stack), with
+  `VOICEBM_LIVE_STT_MODEL` set.
+- `tts/captions`: when each phrase and word of the reply is spoken. From
+  `pocket-tts2` in the same repository, with `POCKET_TTS_CAPTION_TOPIC` set.
+
+Then add the automation in
+[`homeassistant-automation.yaml`](../components/live_captions/homeassistant-automation.yaml)
+to Home Assistant. If you changed the device's `name`, change it in the two
+`esphome.waveshare_amoled_216_...` actions too.
+
+`Caption Lead` moves the text if it runs ahead of or behind the voice; 0 should be
+right.
 
 ### Battery band automation
 
@@ -212,6 +242,9 @@ The heavy lifting lives in [`components/`](../components):
 - `waveshare_duplex_audio` — single I2S port used in both directions (TDM
   4-slot), ES7210 TDM setup including the ADC3/ADC4 clock un-gating that makes
   the AEC reference audible, ESP-SR AFE integration, energy barge-in.
+- `live_captions` — the text logic for both captions, with its test in `tests/`.
+- `spi_bounce` — a fixed buffer for display transfers, so drawing keeps working when
+  internal memory runs low during a reply.
 - `axp2101` — PMU: charger defaults, `Charging Enabled` switch, 10 % floor.
 - `lvgl_screenshot` — JPEG snapshot of the LVGL draw buffer over HTTP.
 - `sh_radio`, `resampler`, `stream_microphone` — radio directory, patched

@@ -1,3 +1,8 @@
-text_sensor:
+# Numeric uptime (seconds, device_class duration): HA formats it as "3 h 12 min"
+# and the history is a sawtooth chart where every reboot drops to zero.
+# (Was a text_sensor: "1h48m" strings, recorded as text, no chart.)
+sensor:
   - platform: uptime
     name: Uptime
+    update_interval: 60s
+    entity_category: diagnostic

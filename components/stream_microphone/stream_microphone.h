@@ -48,9 +48,12 @@ class StreamMicrophone : public Component {
   void restore_nvs_();
   void save_nvs_(const std::string &key, const std::string &value);
 
-  std::string target_ip_{"192.168.1.2"};
+  std::string target_ip_{"127.0.0.1"};
   uint16_t target_port_{5005};
   uint8_t gain_factor_{1};
+
+  uint32_t send_failures_{0};
+  uint32_t last_failure_log_{0};
 
   struct sockaddr_storage dest_addr_{};
   std::unique_ptr<socket::Socket> socket_{nullptr};

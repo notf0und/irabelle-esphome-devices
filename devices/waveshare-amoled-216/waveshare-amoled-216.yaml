@@ -84,7 +84,7 @@ globals:
    - id: aec_gain_db
      type: float
      restore_value: yes
-     initial_value: '8.0'
+     initial_value: '3.5'
 
    # 0 = normal, 1 = aggressive, 2 = very_aggressive. The optional
    # "AEC NLP Level" select in waveshare-advanced-audio.yaml writes here; the
@@ -150,32 +150,47 @@ globals:
      restore_value: yes
      initial_value: 'true'
 
-   - id: request_full_text
-     type: std::string
-     initial_value: ''
+   # ── Live captions ────────────────────────────────────────────────────────
+   # All text logic is in components/live_captions (unit-tested on a PC).
+   # Request: voicebm publishes partial transcripts + the speaker's name while
+   # the user talks. Reply: the TTS server publishes every phrase with its exact
+   # start in the audio and then the start of each word. Both arrive over MQTT ->
+   # the Home Assistant automation "Waveshare live captions" -> api actions below.
+   - id: live_request
+     type: live_captions::LiveRequest
+   - id: reply_caption
+     type: live_captions::ReplyCaption
 
-   - id: response_full_text
-     type: std::string
-     initial_value: ''
+   # Frames of ANNOUNCEMENT audio the DAC has really played (48 kHz), counted by
+   # the mixer's per-source playback callback. Unlike the speaker's own counter it
+   # ignores the radio and the start-up delay, so zero is exactly the first sample
+   # of the answer and no latency guess is needed.
+   - id: announcement_frames
+     type: uint32_t
+     initial_value: '0'
 
-   # ── Voice caption sync ───────────────────────────────────────────────────
-   # The response text used to be paged out on a fixed wall-clock timer (30
-   # chars every 4 s). That could not stay in step with the voice: the TTS text
-   # arrives in one piece, sometimes before and sometimes after the audio
-   # starts, and the audio path buffers ~1 s in front of the DAC. Captions are
-   # now advanced from the speaker's real playback clock
-   # (WaveshareDuplexSpeaker::get_played_frames()) and show one sentence of the
-   # response at a time, so the text tracks what is actually being spoken.
+   - id: reply_progress_frames   # announcement_frames when the reply last made a sound
+     type: uint32_t
+     restore_value: no
+     initial_value: '0'
+   - id: reply_progress_ms       # ... and when that was
+     type: uint32_t
+     restore_value: no
+     initial_value: '0'
+   - id: reply_stalled
+     type: bool
+     restore_value: no
+     initial_value: 'false'
    - id: caption_active          # a TTS response is being captioned
      type: bool
      initial_value: 'false'
 
-   - id: caption_epoch_valid     # playback-clock origin has been latched
+   - id: caption_epoch_valid     # this response's announcement is in flight
      type: bool
      initial_value: 'false'
 
-   - id: caption_epoch_frames    # speaker frames when the audio actually started
-     type: uint64_t
+   - id: caption_epoch_frames    # announcement_frames when the request ended
+     type: uint32_t
      initial_value: '0'
 
    - id: caption_rate_mcps       # speaking rate, milli-chars/s (self-calibrating)
@@ -183,26 +198,14 @@ globals:
      restore_value: yes
      initial_value: '14000'
 
-   - id: caption_lead_ms         # constant trim for pipeline/start latency
+   - id: caption_trim_ms         # manual fine tuning, normally 0
      type: int
      restore_value: yes
-     initial_value: '400'
-
-   - id: caption_last_start      # last rendered sentence span (avoids LVGL churn)
-     type: int
-     initial_value: '-1'
-
-   - id: caption_last_end
-     type: int
-     initial_value: '-1'
+     initial_value: '0'
 
    - id: caption_span_text
      type: std::string
      initial_value: ''
-
-   - id: caption_changed
-     type: bool
-     initial_value: 'false'
 
    # millis() deadline after which the response caption is cleared. Set once the
    # announcement has stopped feeding the speaker, as "now + whatever is still
@@ -282,7 +285,7 @@ esp32:
       # The media ring buffer below is also reduced (2 MB -> 512 kB) so PSRAM
       # keeps a healthy reserve. Recovery if this ever boot-loops: the
       # bootloader has app rollback enabled, `safe mode`/OTA re-flash works over
-      # WiFi, and the board is on USB (/dev/ttyUSB0) via scripts/flash-usb.sh.
+      # WiFi, and USB re-flash works via scripts/flash-usb.sh.
       # NOTE: psram's to_code() runs after the user options and re-adds
       # CONFIG_SPIRAM_USE_CAPS_ALLOC=y; the options are written sorted, so
       # MALLOC (later alphabetically) wins the Kconfig choice. Verified in the
@@ -292,12 +295,20 @@ esp32:
       CONFIG_SPIRAM_SPEED_80M: "y"
       CONFIG_SPIRAM_USE_MALLOC: "y"
       CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "2048"
+      # WiFi/lwIP buffers in PSRAM too: they were a main source of internal-RAM
+      # fragmentation (largest internal block fell to ~9 KB within minutes of
+      # boot), which made the AFE fail to recreate and silently fall back to
+      # plain esp_aec. Same choice as esphome-audio-stack on the sister board.
+      CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
+      # Per-task CPU accounting for the "CPU Stats Log" diagnostic switch.
+      CONFIG_FREERTOS_USE_TRACE_FACILITY: "y"
+      CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS: "y"
       CONFIG_SPIRAM_MEMTEST: "n"
 
 esphome:
   id: ${id}
   name: ${name}
-  min_version: 2026.8.0
+  min_version: 2026.11.1
   friendly_name: ${friendly_name}
   name_add_mac_suffix: ${name_add_mac_suffix}
   on_boot:
@@ -313,6 +324,10 @@ esphome:
     - priority: 400
       then:
         - lambda: |-
+            id(${id}_announcement_speaker)->add_audio_output_callback(
+                [](uint32_t frames, int64_t) { id(announcement_frames) += frames; });
+            id(${id}_microphone)->add_tap_callback(
+                [](const std::vector<uint8_t> &d) { id(${id}_tap_stream).send(d); });
             // Post-AFE gain drives both micro_wake_word and the STT stream; it
             // is restored from flash, so push it into the component at boot.
             id(${id}_microphone)->set_aec_gain(id(aec_gain_db));
@@ -440,10 +455,16 @@ audio_adc:
 
 # Microphone via duplex I2S TDM (reads ES7210 slot 0 = MIC1)
 stream_microphone:
-  id: ${id}_stream
-  ip_address: ${stream_ip}
-  port: ${stream_port}
-  gain_factor: 1
+  - id: ${id}_stream
+    ip_address: ${stream_ip}
+    port: ${stream_port}
+    gain_factor: 1
+  # Raw mic/reference debug tap (see the "Mic Debug Tap" select).
+  - id: ${id}_tap_stream
+    entity_prefix: Mic Tap
+    ip_address: ${stream_ip}
+    port: 5007
+    gain_factor: 1
 
 microphone:
   - platform: waveshare_duplex_audio
@@ -455,7 +476,8 @@ microphone:
     # Post-AFE software gain (start value; the HA number + restored global win).
     # The AFE runs WITHOUT AGC by default (like the vendor firmware), so this is
     # the knob that sets the level for the wake word and for STT.
-    aec_gain: 8.0
+    # 8.0 suited the old esp_aec path; on the AFE output it clips loud syllables.
+    aec_gain: 3.5
     aec_nlp: aggressive
     on_data:
       - lambda: |-
@@ -589,6 +611,33 @@ switch:
     restore_mode: ALWAYS_ON
     internal: true
 
+  # Double-talk test: keeps the stop model running (as during an answer) but
+  # only logs detections. Pair with "Test Inject Level" and a test announcement.
+  # Diagnostics: log per-task CPU usage every 10 s (FreeRTOS run-time stats).
+  - platform: template
+    name: CPU Stats Log
+    id: ${id}_cpu_stats_log
+    entity_category: diagnostic
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    icon: mdi:cpu-64-bit
+    turn_on_action:
+      - lambda: 'id(${id}_microphone)->set_cpu_stats(true);'
+    turn_off_action:
+      - lambda: 'id(${id}_microphone)->set_cpu_stats(false);'
+
+  - platform: template
+    name: Stop Word Test
+    id: ${id}_stop_word_test
+    entity_category: diagnostic
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    icon: mdi:test-tube
+    turn_on_action:
+      - micro_wake_word.enable_model: stop
+    turn_off_action:
+      - micro_wake_word.disable_model: stop
+
   - platform: template
     name: Stream Audio
     id: stream_audio
@@ -646,6 +695,7 @@ display:
     id: ${id}_display
     spi_id: spi_lcd
     model: WAVESHARE-ESP32-S3-TOUCH-AMOLED-2.16
+    # No psram_dma here: it underflows during playback (see spi_bounce).
 
     auto_clear_enabled: false
     update_interval: never
@@ -953,6 +1003,14 @@ sensor:
         - script.execute: update_time
 
 text_sensor:
+  # When and why a spoken reply last went silent halfway (see "Live captions").
+  - platform: template
+    name: "Last Reply Stall"
+    id: ${id}_last_reply_stall
+    icon: mdi:lan-disconnect
+    entity_category: diagnostic
+    update_interval: never
+
   # Which microphone front-end is actually running. Reads back the component
   # state, so it shows "aec" if the AFE failed to initialise and fell back.
   - platform: homeassistant
@@ -1114,6 +1172,25 @@ binary_sensor:
 
 api:
   id: ${id}_api
+  actions:
+    # Called by the Home Assistant automation "Waveshare live captions".
+    - action: live_request
+      variables:
+        request_id: string
+        speaker_name: string
+        transcript: string
+        is_final: bool
+      then:
+        - lambda: 'id(live_request).on_live(request_id, speaker_name, transcript, is_final);'
+    - action: reply_caption
+      variables:
+        session: string
+        index: int
+        start_ms: int
+        phrase: string
+        word_times: string
+      then:
+        - lambda: 'id(reply_caption).on_caption(session, index, start_ms, phrase, word_times);'
 
 
 # Voice Assistant
@@ -1123,8 +1200,11 @@ voice_assistant:
   media_player: ${id}_media_player
   micro_wake_word: mww
   use_wake_word: false
-  noise_suppression_level: 3
-  auto_gain: 31dBFS
+  # The device already cleans the audio (AFE: AEC + NSNet2), so HA must not run
+  # its speex noise suppression / AGC on top: stacked NS + max AGC pumps the level
+  # and eats consonants, which hurts STT. Backup: backups/audio-quality-2026-10-23/
+  noise_suppression_level: 0
+  auto_gain: 0dBFS
 
 
   on_intent_progress:
@@ -1135,8 +1215,23 @@ voice_assistant:
     - logger.log: 'VOICE_ASSISTANT: on_listening'
     - lambda: |-
         id(va_active) = true;
-        // New interaction: re-latch the caption playback clock once this
-        // response's audio actually starts (see the 50 ms caption interval).
+        // Both texts are cut into blocks of two rows, measured in their own font.
+        auto layout_for = [](lv_obj_t *label, int width) {
+          live_captions::Layout l;
+          l.width = width;
+          l.measure = [label](const std::string &s) {
+            lv_point_t size;
+            lv_text_get_size(&size, s.c_str(), lv_obj_get_style_text_font(label, LV_PART_MAIN),
+                             lv_obj_get_style_text_letter_space(label, LV_PART_MAIN), 0, LV_COORD_MAX,
+                             LV_TEXT_FLAG_NONE);
+            return (int) size.x;
+          };
+          return l;
+        };
+        id(live_request).set_layout(layout_for(id(request_text), 440));   // widths: main.yaml
+        id(reply_caption).set_layout(layout_for(id(response_text), 460));
+        id(live_request).begin();
+        id(reply_caption).close();
         id(caption_epoch_valid) = false;
         id(caption_active) = false;
         id(caption_hide_at) = 0;
@@ -1154,6 +1249,13 @@ voice_assistant:
     - lvgl.label.update:
         id: request_text
         text: ""
+    # Visible from the start: the words appear while they are being said.
+    - if:
+        condition:
+          lambda: 'return id(show_request_text);'
+        then:
+          - lvgl.widget.show:
+              id: request_text
     # Request 4: a wake word from ANY page (radio, settings, sub-pages) brings
     # the main screen up, so the listening UI and the request/response text are
     # visible. topbar is hidden on main_page (it belongs to the apps/settings
@@ -1220,7 +1322,7 @@ voice_assistant:
     - script.execute: stop_animate_status_line
     - lambda: |-
         id(va_active) = false;
-        id(request_full_text) = "";
+        id(live_request).close();
         // Neither text is cleared here. This handler is bounded by an 8 s timeout
         // so the mixer always gets un-ducked, and it also runs when the LLM has
         // finished but the device still has seconds of streamed TTS left to play
@@ -1231,26 +1333,15 @@ voice_assistant:
         if (id(caption_hide_at) == 0 && !id(caption_epoch_valid)) {
           id(caption_hide_at) = millis() + id(${id}_speaker)->get_buffered_ms() + 250;
         }
-        id(caption_last_start) = -1;
-        id(caption_last_end) = -1;
-        id(caption_span_text) = "";
-        id(caption_changed) = false;
 
   on_stt_end:
     - logger.log: 'VOICE_ASSISTANT: on_stt_end'
-    - lambda: 'id(request_full_text) = x;'
-    - if:
-        condition:
-          lambda: 'return id(show_request_text);'
-        then:
-          # Show the whole utterance instead of paging through it 30 characters
-          # at a time. The request text now stays on screen for the whole answer,
-          # and the old pager looped back to the start when it ran out.
-          - lvgl.widget.show:
-              id: request_text
-          - lvgl.label.update:
-              id: request_text
-              text: !lambda 'return id(request_full_text);'
+    - lambda: |-
+        // The transcript HA acts on replaces the live guesses. From here on the
+        // only announcement audio is this answer, so its clock starts now.
+        id(live_request).set_final(x);
+        id(reply_caption).begin();
+        id(caption_epoch_frames) = id(announcement_frames);
     - script.execute: stop_animate_status_line
     - script.execute: animate_status_line
 
@@ -1264,29 +1355,27 @@ voice_assistant:
     - logger.log: 'VOICE_ASSISTANT: on_tts_start'
     - lambda: 'id(tts_start_ms) = millis();'
     - lambda: |-
-        // The whole TTS text arrives here in one piece. It is NOT paged out on a
-        // timer: the caption interval renders whichever sentence the speaker's
-        // playback clock says is being spoken. The epoch is deliberately left
-        // alone — if the announcement already started before this event, the
-        // clock is already running, so the first caption shown is the sentence
-        // actually being spoken rather than the start of the response.
-        id(response_full_text) = x;
+        // Only used when the TTS server sent no timings (cached audio, other
+        // engines); with streaming the audio may already be playing by now.
+        id(reply_caption).set_full_text(x);
         id(caption_active) = true;
         id(caption_hide_at) = 0;
-        id(caption_last_start) = -1;
-        id(caption_last_end) = -1;
-        id(caption_span_text) = "";
-        id(caption_changed) = false;
+    # No timings yet: this may be audio Home Assistant saved earlier, which the TTS
+    # server never sees. Ask it (via the HA automation) to time the saved file.
+    - if:
+        condition:
+          lambda: 'return !id(reply_caption).timed();'
+        then:
+          - homeassistant.event:
+              event: esphome.waveshare_reply_text
+              data:
+                text: !lambda 'return x;'
     - if:
         condition:
           lambda: 'return id(show_response_text);'
         then:
-          # Blank the label BEFORE showing it. A hidden label keeps its previous
-          # text, so without this the last answer flashes on screen until the
-          # caption interval renders the first piece of this one.
-          - lvgl.label.update:
-              id: response_text
-              text: ""
+          # Blanked in on_listening. Not here: with a streamed answer the caption
+          # can already be running when this event arrives.
           - lvgl.widget.show:
               id: response_text
 
@@ -1369,10 +1458,8 @@ micro_wake_word:
   models:
     - model: 'https://github.com/kahrendt/microWakeWord/releases/download/okay_nabu_20241226.3/okay_nabu.json'
       id: okay_nabu
-    - model: hey_jarvis
-      id: hey_jarvis
-    - model: hey_mycroft
-      id: hey_mycroft
+    # Only "Okay Nabu" (+ the internal stop model): every extra model runs an
+    # inference per 20 ms frame, and CPU is the limit during TTS playback.
     - model: 'https://github.com/kahrendt/microWakeWord/releases/download/stop/stop.json'
       id: stop
       internal: true
@@ -1381,38 +1468,58 @@ micro_wake_word:
   vad:
     model: 'https://github.com/esphome/micro-wake-word-models/raw/main/models/v2/vad.json'
   on_wake_word_detected:
-    # Only react when listening is enabled (power-button mute guard)
+    - logger.log:
+        level: INFO
+        format: "MWW detected: %s"
+        args: ['wake_word.c_str()']
+    # Double-talk test mode: count detections only, never act on them.
     - if:
         condition:
-          lambda: 'return id(wake_word_enabled);'
+          switch.is_on: ${id}_stop_word_test
         then:
-          # If voice assistant is active (STT/thinking), stop it
+          - logger.log:
+              level: INFO
+              format: "Stop word test: detection logged, no action"
+        else:
+          # Only react when listening is enabled (power-button mute guard)
           - if:
               condition:
-                voice_assistant.is_running:
+                lambda: 'return id(wake_word_enabled);'
               then:
-                - voice_assistant.stop:
-              else:
-                # If timer is ringing, stop it
+                # If voice assistant is active (STT/thinking), stop it
                 - if:
                     condition:
-                       lambda: 'return id(timer_ringing);'
+                      voice_assistant.is_running:
                     then:
-                      - script.execute: stop_timer_ringing
+                      - voice_assistant.stop:
                     else:
-                      # If TTS is announcing, stop it (catches "Stop" wake word during TTS)
+                      # If timer is ringing, stop it
                       - if:
                           condition:
-                            media_player.is_announcing:
-                              id: ${id}_media_player
+                             lambda: 'return id(timer_ringing);'
                           then:
-                            - media_player.stop:
-                                id: ${id}_media_player
+                            - script.execute: stop_timer_ringing
                           else:
-                            # Normal wake word → start voice assistant
-                            - voice_assistant.start:
-                                wake_word: !lambda return wake_word;
-                            - script.execute: wake_display
+                            # If TTS is announcing, stop it (catches "Stop" wake word during TTS)
+                            - if:
+                                condition:
+                                  media_player.is_announcing:
+                                    id: ${id}_media_player
+                                then:
+                                  - media_player.stop:
+                                      id: ${id}_media_player
+                                else:
+                                  # Normal wake word → start voice assistant.
+                                  # Not for "Stop": said to end a follow-up question, it
+                                  # is often recognised just after listening has ended,
+                                  # and used to start listening all over again.
+                                  - if:
+                                      condition:
+                                        lambda: 'return wake_word != "Stop";'
+                                      then:
+                                        - voice_assistant.start:
+                                            wake_word: !lambda return wake_word;
+                                        - script.execute: wake_display
 
 script:
   # ── Internet radio UI ─────────────────────────────────────────────────────
@@ -1747,80 +1854,20 @@ script:
                     now.strftime("%a, %d %b").c_str());
                   return std::string(buf);
 
-  # Renders the sentence of the response that the DAC playback clock says is
-  # being spoken. Executed by the 50 ms "Voice caption" interval below.
+  # Shows the phrase being spoken with the current word in the accent colour.
+  # Executed by the 50 ms "Live captions" interval below.
   - id: update_caption
     then:
-      - lambda: |-
-          const std::string &text = id(response_full_text);
-          const int n = (int) text.size();
-          const uint64_t frames = id(${id}_speaker)->get_played_frames();
-          const uint32_t sample_rate = id(${id}_speaker)->get_output_sample_rate();
-
-          if (n == 0 || sample_rate == 0 || frames < id(caption_epoch_frames)) {
-            id(caption_changed) = false;
-            return;
-          }
-
-          // Milliseconds of audio actually played since this response started,
-          // trimmed by the constant pipeline / start-up latency.
-          int64_t played_ms =
-              (int64_t) ((frames - id(caption_epoch_frames)) * 1000ULL / sample_rate);
-          played_ms -= id(caption_lead_ms);
-          if (played_ms < 0) played_ms = 0;
-
-          // Where in the text that lands. Sentence lengths vary a lot, so time
-          // is apportioned by character count across the whole response.
-          const int64_t target =
-              played_ms * (int64_t) id(caption_rate_mcps) / 1000000;
-
-          // A '.' only ends a sentence when whitespace/end follows it, so
-          // decimals such as "3.5" are not split in two. A comma/semicolon/colon
-          // is also a break point, but only once the current piece has grown
-          // past SOFT_BREAK: a single sentence in a long answer can otherwise be
-          // far more lines than the caption has room for. HARD_BREAK is the
-          // backstop for a piece with no punctuation at all.
-          constexpr int SOFT_BREAK = 70;
-          constexpr int HARD_BREAK = 140;
-          auto is_terminator = [&text, n](int j, int piece_start) -> bool {
-            const char c = text[j];
-            if ((j - piece_start) >= HARD_BREAK && c == ' ') return true;
-            if (c == '!' || c == '?' || c == '\n') return true;
-            if (c == ',' || c == ';' || c == ':') return (j - piece_start) >= SOFT_BREAK;
-            if (c != '.') return false;
-            if (j + 1 >= n) return true;
-            const char d = text[j + 1];
-            return d == ' ' || d == '\n' || d == '\t' || d == '"' || d == '\'' ||
-                   d == ')' || d == ']';
-          };
-
-          // Walk the pieces until the one covering `target` is found; once the
-          // text runs out the last piece stays on screen.
-          int start = 0, end = n, i = 0;
-          while (i < n) {
-            int j = i;
-            while (j < n && !is_terminator(j, i)) j++;
-            if (j < n) j++;
-            if (target < j || j >= n) { start = i; end = j; break; }
-            i = j;
-            while (i < n && text[i] == ' ') i++;
-          }
-          while (start < end && (text[start] == ' ' || text[start] == '\n')) start++;
-          while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\n')) end--;
-
-          // Only touch the label when the sentence actually changes, so a
-          // 50 ms tick does not redraw the panel 20 times a second.
-          if (start != id(caption_last_start) || end != id(caption_last_end)) {
-            id(caption_last_start) = start;
-            id(caption_last_end) = end;
-            id(caption_span_text) = text.substr(start, end - start);
-            id(caption_changed) = true;
-          } else {
-            id(caption_changed) = false;
-          }
       - if:
           condition:
-            lambda: 'return id(caption_changed);'
+            lambda: |-
+              const uint32_t frames = id(announcement_frames) - id(caption_epoch_frames);
+              const uint32_t sample_rate = id(${id}_speaker)->get_output_sample_rate();
+              if (sample_rate == 0) return false;
+              const int64_t played_ms = (int64_t) frames * 1000 / sample_rate - id(caption_trim_ms);
+              return id(reply_caption).update(played_ms, id(caption_rate_mcps),
+                                              live_captions::on_black(id(accent_color)),
+                                              id(caption_span_text));
           then:
             - lvgl.label.update:
                 id: response_text
@@ -1869,6 +1916,8 @@ external_components:
   #   components/stream_microphone      raw mic streaming to a TCP host
   #   components/sh_radio               internet-radio directory + favourites
   #   components/resampler              patched stock resampler (stream rate changes)
+  #   components/live_captions          live request text + word-by-word reply captions
+  #   components/spi_bounce             keeps the display drawing when internal RAM runs low
   - source:
       type: git
       url: https://github.com/notf0und/irabelle-esphome-devices
@@ -1881,7 +1930,12 @@ external_components:
       - stream_microphone
       - sh_radio
       - resampler
+      - live_captions
+      - spi_bounce
     refresh: 1d
+
+live_captions:
+spi_bounce:
 
 logger:
   # Everything below INFO is hidden - the yaml is full of logger.log debug
@@ -1988,39 +2042,91 @@ interval:
             - logger.log: "Timer active, updating display"
             - script.execute: update_timer_display
 
-  # ── Voice caption: lock the on-screen text to the DAC playback clock ───────
-  # Runs fast only while a response is being captioned; otherwise it falls
-  # through three cheap checks. See the caption globals for the rationale.
+  # ── Live captions ──────────────────────────────────────────────────────────
+  # Cheap checks unless someone is talking; see live_captions.h.
   - interval: 50ms
     then:
-      # Latch the playback origin the first time audio is really in flight.
-      # media_player.is_announcing goes true as soon as the announcement URL is
-      # queued — before any audio is fetched, decoded or buffered — so it is
-      # only the gate; the clock itself starts at the speaker's frame counter.
+      # Request: one more word per tick, so it reads as it is being said.
       - if:
           condition:
-            lambda: |-
-              return !id(caption_epoch_valid)
-                  && (id(va_active) || id(caption_active));
+            lambda: 'return id(show_request_text) && id(live_request).tick();'
           then:
+            - lvgl.label.update:
+                id: request_text
+                text: !lambda 'return id(live_request).render(live_captions::on_black(id(accent_color)));'
+      # The answer's announcement has started. A streamed answer starts before
+      # on_tts_start, so captioning must not wait for that event.
+      - if:
+          condition:
+            - lambda: |-
+                return !id(caption_epoch_valid) &&
+                       id(announcement_frames) != id(caption_epoch_frames) &&
+                       (id(caption_active) || id(reply_caption).timed());
+            - media_player.is_announcing:
+                id: ${id}_media_player
+          then:
+            - lambda: |-
+                id(caption_epoch_valid) = true;
+                id(caption_active) = true;
+                id(caption_hide_at) = 0;
             - if:
                 condition:
-                  - media_player.is_announcing:
-                      id: ${id}_media_player
+                  lambda: 'return id(show_response_text);'
                 then:
-                  - lambda: |-
-                      id(caption_epoch_frames) = id(${id}_speaker)->get_played_frames();
-                      id(caption_epoch_valid) = true;
-                      ESP_LOGI("caption", "clock latched at frame %llu",
-                               (unsigned long long) id(caption_epoch_frames));
-      # Render the sentence the playback clock is currently on.
+                  - lvgl.widget.show:
+                      id: response_text
       - if:
           condition:
             lambda: |-
-              return id(caption_active) && id(caption_epoch_valid)
-                  && id(show_response_text) && !id(response_full_text).empty();
+              // caption_hide_at: the last words are still queued ahead of the DAC
+              return (id(caption_epoch_valid) || id(caption_hide_at) != 0) &&
+                     id(announcement_frames) != id(caption_epoch_frames) && id(show_response_text);
           then:
             - script.execute: update_caption
+      # The reply went silent halfway: its audio stopped arriving. ESPHome waits 30 s
+      # before giving up, with the last words frozen on screen and no wake word. Hide
+      # the text after 3 s (it returns if the audio does) and end the reply after 8 s.
+      - lambda: |-
+          const uint32_t now = millis();
+          if (!id(caption_epoch_valid) || id(announcement_frames) != id(reply_progress_frames)) {
+            if (id(reply_stalled) && id(caption_epoch_valid) && id(show_response_text))
+              lv_obj_remove_flag(id(response_text), LV_OBJ_FLAG_HIDDEN);
+            id(reply_progress_frames) = id(announcement_frames);
+            id(reply_progress_ms) = now;
+            id(reply_stalled) = false;
+          } else if (!id(reply_stalled) && now - id(reply_progress_ms) > 3000) {
+            id(reply_stalled) = true;
+            lv_obj_add_flag(id(response_text), LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(id(request_text), LV_OBJ_FLAG_HIDDEN);
+            char buf[120];
+            snprintf(buf, sizeof(buf), "%s after %u s: wifi %s %d dBm, internal RAM %u free, largest %u",
+                     id(${id}_time).now().strftime("%d %b %H:%M:%S").c_str(),
+                     (unsigned) ((id(announcement_frames) - id(caption_epoch_frames)) /
+                                 std::max<uint32_t>(id(${id}_speaker)->get_output_sample_rate(), 1)),
+                     wifi::global_wifi_component->is_connected() ? "up" : "DOWN",
+                     (int) wifi::global_wifi_component->wifi_rssi(),
+                     (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+            ESP_LOGW("caption", "reply stalled %s", buf);
+            id(${id}_last_reply_stall).publish_state(buf);
+          }
+      - if:
+          condition:
+            lambda: 'return id(reply_stalled) && millis() - id(reply_progress_ms) > 8000;'
+          then:
+            - logger.log:
+                level: WARN
+                format: "Reply audio did not come back, ending the reply"
+            - lambda: 'id(reply_progress_ms) = millis();'
+            - if:
+                condition:
+                  voice_assistant.is_running:
+                then:
+                  - voice_assistant.stop:
+                else:
+                  - media_player.stop:
+                      id: ${id}_media_player
+                      announcement: true
       # Announcement over: stop the clock, fold this response's measured speaking
       # rate into the running average, and schedule the caption to be cleared
       # only once the audio still queued in the speaker ring has been played.
@@ -2035,8 +2141,8 @@ interval:
                         id: ${id}_media_player
                 then:
                   - lambda: |-
-                      const std::string &text = id(response_full_text);
-                      const uint64_t frames = id(${id}_speaker)->get_played_frames();
+                      const std::string &text = id(reply_caption).full_text();
+                      const uint32_t frames = id(announcement_frames) - id(caption_epoch_frames);
                       const uint32_t sample_rate = id(${id}_speaker)->get_output_sample_rate();
                       // The announcement pipeline is drained, but its audio is
                       // not necessarily audible yet: hold the caption for what is
@@ -2047,15 +2153,9 @@ interval:
                         ESP_LOGI("caption", "announcement drained, %u ms still queued",
                                  (unsigned) queued_ms);
                       }
-                      if (sample_rate > 0 && frames > id(caption_epoch_frames) &&
-                          !text.empty()) {
-                        const int64_t total_ms = (int64_t) ((frames - id(caption_epoch_frames)) *
-                                                            1000ULL / sample_rate);
-                        // The clock was latched when the announcement was queued,
-                        // so total_ms still contains the start-up delay that
-                        // caption_lead_ms trims. Take that out before measuring
-                        // the speaking rate, otherwise the rate comes out slow.
-                        const int64_t speech_ms = total_ms - (int64_t) id(caption_lead_ms);
+                      if (sample_rate > 0 && frames > 0 && !text.empty()) {
+                        // Average pace, for answers that come without timings.
+                        const int64_t speech_ms = (int64_t) frames * 1000 / sample_rate;
                         // Skip responses the ESPHome API truncated at 500 chars:
                         // the text we hold is shorter than what was spoken, which
                         // would bias the measured rate downwards.
@@ -2075,7 +2175,6 @@ interval:
                       }
                       id(caption_epoch_valid) = false;
                       id(caption_active) = false;
-
       # Clear both texts once the queued audio has drained. Kept separate from
       # on_end: that path is bounded by an 8 s timeout so the mixer always gets
       # un-ducked, which used to fire mid-answer and wipe them.
@@ -2085,7 +2184,11 @@ interval:
               return id(caption_hide_at) != 0 &&
                      (int32_t) (millis() - id(caption_hide_at)) >= 0;
           then:
-            - lambda: 'id(caption_hide_at) = 0;'
+            - lambda: |-
+                id(caption_hide_at) = 0;
+                // Keep the captions if the answer's audio has not started yet
+                // (slow first phrase): they are shown again when it does.
+                if (id(announcement_frames) != id(caption_epoch_frames)) id(reply_caption).close();
             - lvgl.widget.hide:
                 id: response_text
             - lvgl.widget.hide:
@@ -2169,6 +2272,43 @@ button:
           id: topbar
 
 number:
+  # Stop-word sensitivity. Lower = catches "stop" more often over the residual
+  # TTS echo (the echo leaves the near-end voice 7-9 dB under the residue at
+  # volume 0.7), at the risk of false stops. Restored across reboots.
+  - platform: template
+    name: "Stop Word Cutoff"
+    id: ${id}_stop_word_cutoff
+    entity_category: config
+    icon: mdi:tune-vertical
+    optimistic: true
+    restore_value: true
+    initial_value: 0.40
+    min_value: 0.05
+    max_value: 0.95
+    step: 0.01
+    mode: box
+    on_value:
+      - lambda: |-
+          id(stop)->set_probability_cutoff((uint8_t) (x * 255.0f + 0.5f));
+          ESP_LOGI("mww", "Stop word cutoff -> %.2f", x);
+
+  # Double-talk test: near-end "Stop." injection level into MIC1 (active-speech
+  # RMS in raw ADC units; 0 = off). Diagnostics only, never restored.
+  - platform: template
+    name: "Test Inject Level"
+    id: ${id}_test_inject_level
+    entity_category: diagnostic
+    icon: mdi:account-voice
+    optimistic: true
+    restore_value: false
+    initial_value: 0
+    min_value: 0
+    max_value: 4000
+    step: 10
+    mode: box
+    set_action:
+      - lambda: 'id(${id}_microphone)->set_inject_level(x);'
+
   # Analog input level (ES7210 PGA, before the ADC). Raise this FIRST when the
   # mic seems quiet; then bring AEC Gain back down to ~1-4. Doing it the other
   # way round (huge post-gain) amplifies noise/echo and wrecks the wake word.
@@ -2192,11 +2332,9 @@ number:
             ESP_LOGI("micgain", "set_mic_gain(%.1f dB) -> %s", x, ok ? "ok" : "FAILED");
     lambda: 'return id(mic_analog_gain_db);'
 
-  # Live tuning for the voice caption sync. The playback clock is latched when
-  # the announcement is *queued*, but the first audio only reaches the DAC after
-  # the TTS is fetched and decoded (~0.3-0.7 s), so this trims that start-up
-  # delay. Raise it if the caption runs AHEAD of the voice, lower it if the
-  # caption lags BEHIND. Changing it takes effect on the next answer.
+  # Fine tuning for the captions. They follow the audio actually played, so 0
+  # should be right. Raise it if the text runs AHEAD of the voice, lower it if it
+  # lags BEHIND. Takes effect immediately.
   - platform: template
     name: "Caption Lead"
     id: ${id}_caption_lead
@@ -2210,15 +2348,35 @@ number:
     set_action:
       then:
         - lambda: |-
-            id(caption_lead_ms) = (int) x;
+            id(caption_trim_ms) = (int) x;
             ESP_LOGI("caption", "lead set to %d ms", (int) x);
-    lambda: 'return id(caption_lead_ms);'
+    lambda: 'return id(caption_trim_ms);'
 
   # RMS threshold (after "AEC Gain", both knobs live in
   # waveshare-advanced-audio.yaml) that counts as someone speaking over the
   # answer. Silence/residual sits below ~30, normal speech lands in the hundreds,
   # so raise it if background noise stops the answer by itself.
 select:
+
+  # Diagnostics: two raw mic/reference slots (int16 stereo @ 16 kHz) as UDP to
+  # the "Mic Tap" address (port 5007), for offline AEC tuning. Skips packets while internal RAM
+  # is low.
+  - platform: template
+    name: "Mic Debug Tap"
+    id: ${id}_mic_debug_tap
+    entity_category: diagnostic
+    icon: mdi:waveform
+    optimistic: true
+    restore_value: false
+    options: ["off", "mic1+ref", "mic2+ref", "mic1+mic2"]
+    initial_option: "off"
+    set_action:
+      - lambda: |-
+          int mode = 0;
+          if (x == "mic1+ref") mode = 1;
+          else if (x == "mic2+ref") mode = 2;
+          else if (x == "mic1+mic2") mode = 3;
+          id(${id}_microphone)->set_debug_tap(mode);
 
   - platform: template
     name: "Audio Frontend"

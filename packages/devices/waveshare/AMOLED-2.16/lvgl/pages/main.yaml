@@ -15,13 +15,12 @@
             widgets:
               - label:
                   id: request_text
+                  recolor: true   # live_captions.h colours the speaker / current word
                   x: 20
                   y: 35
                   width: 440
-                  # The whole utterance is shown (no more 30-character pager) and
-                  # it now stays up for the entire answer, so it wraps over up to
-                  # three lines instead of clipping at one. The weather icon
-                  # starts at y 141.
+                  # At most two rows: live_captions.h shows the last block of a
+                  # long request. The weather icon starts at y 141.
                   height: 100
                   text: ""
                   hidden: true
@@ -66,13 +65,11 @@
                   text_font: montserrat_28
               - label:
                   id: response_text
-                  # Bottom-anchored and auto-height: the caption grows upward as
-                  # the spoken sentence needs more lines, instead of being clipped
-                  # by a fixed box. The bottom edge sits just above the pulsing
-                  # status line (a 50 px line widget centred 25 px above the
-                  # canvas bottom, so its visible rule is at ~y 430), which leaves
-                  # roughly 120 px — four lines of montserrat_24 — before it would
-                  # reach the date.
+                  recolor: true   # live_captions.h colours the speaker / current word
+                  # Bottom-anchored, just above the pulsing status line. At most two
+                  # rows (live_captions.h cuts longer text into blocks), so it never
+                  # covers the clock, date or weather. Its width is also set in
+                  # on_listening (waveshare-amoled-216.yaml).
                   align: BOTTOM_MID
                   y: -62
                   width: 460

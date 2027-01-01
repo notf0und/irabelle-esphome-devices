@@ -14,7 +14,7 @@
 #     device: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/waveshare-amoled-216.yaml@main
 #     advanced_audio: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/advanced-audio.yaml@main
 #
-# The device package keeps the tuned defaults (AEC gain 8.0, NLP aggressive, fd
+# The device package keeps the tuned defaults (AEC gain 3.5, NLP aggressive, fd
 # canceller, hardware reference, barge-in 200) either way; this only exposes the
 # knobs. Diagnostics below are `internal: true` (log/API only, not in HA).
 
@@ -97,23 +97,6 @@ number:
       then:
         - lambda: 'id(${id}_microphone)->set_barge_in_level(x);'
     lambda: 'return id(${id}_microphone)->get_barge_in_level();'
-
-  - platform: template
-    name: "Chunk Interval"
-    id: ${id}_chunk_interval
-    entity_category: config
-    icon: mdi:timer-settings
-    min_value: 100
-    max_value: 5000
-    step: 100
-    mode: slider
-    unit_of_measurement: "ms"
-    set_action:
-      then:
-        - globals.set:
-            id: chunk_interval_ms
-            value: !lambda 'return (int)x;'
-    lambda: 'return (float)id(chunk_interval_ms);'
 
   # [esp_aec path only] ignored while "Audio Frontend" = afe.
 
@@ -247,12 +230,22 @@ select:
     icon: mdi:surround-sound-2-0
     optimistic: true
     options:
-      - "on"
       - "off"
-    initial_option: "on"
+      - "webrtc"
+      - "nsnet"
+    # Off by default. NSNet2 hard-gates everything it classes as noise (35% of
+    # the samples sent to HA were exactly zero) and clips word onsets/endings:
+    # STT then returns nothing or garbage ("What I'm eating." for "what time is
+    # it"). On a realistic TTS story it did not improve the stop word either.
+    # WebRTC NS measured more expensive here (~22 ms per 32 ms block).
+    initial_option: "off"
     set_action:
       then:
-        - lambda: 'id(${id}_microphone)->set_afe_ns(x == "on");'
+        - lambda: |-
+            int mode = 0;
+            if (x == "webrtc") mode = 1;
+            else if (x == "nsnet") mode = 2;
+            id(${id}_microphone)->set_afe_ns_mode(mode);
 
   - platform: template
     name: "AFE Type"

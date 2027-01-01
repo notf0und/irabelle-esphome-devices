@@ -1,7 +1,33 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 — 2027-01-02
 
+**Before updating the Waveshare:** it now needs ESPHome 2026.11.1 or newer. No USB
+flash is needed.
+
+- **Live captions**: your words appear while you say them, with the speaker's name,
+  and the word being spoken in the reply is highlighted. At most two rows, so the
+  clock and weather are never covered. Needs the Home Assistant automation and the
+  servers described in [the guide](docs/waveshare-amoled-216.md#live-captions);
+  without them the text follows an estimated pace.
+- **Speech recognition**: a proper anti-alias filter on the microphone, noise
+  suppression off by default (on the device and in Home Assistant) because it clipped
+  words, and AEC gain 3.5 instead of 8.0. A board that already stored 8.0 keeps it:
+  set `AEC Gain` once with the advanced audio package.
+- **No lost microphone audio during replies**: capture, processing and output run in
+  separate tasks, and the audio front-end recovers by itself if it cannot start.
+- **"Stop"**: adjustable `Stop Word Cutoff`; saying it after a follow-up question no
+  longer starts listening again.
+- **Only "Okay Nabu" is loaded.** `hey_jarvis` and `hey_mycroft` were removed: each
+  extra model costs CPU that is short while a reply plays.
+- **Interrupted replies**: if the audio stops arriving, the text is hidden after 3 s
+  and the reply ends after 8 s. `Last Reply Stall` records when and why.
+- **Smoother screen**: display transfers use a fixed buffer, which fixes missing text
+  and purple lines when memory runs low.
+- **Uptime is now a numeric sensor in seconds**, no longer a text sensor. Dashboards
+  or automations that used the text need changing. This also applies to the GL-S10.
+- **Advanced audio**: `AFE NS` is now off / webrtc / nsnet; `Chunk Interval` is gone.
+- Diagnostics: `Mic Debug Tap`, `CPU Stats Log`, `Stop Word Test`, `Test Inject Level`.
 - **Waveshare AMOLED 2.16**: the screen no longer times out while a long TTS
   answer is still playing (the idle check now also waits for the announcement
   and the queued audio, not only the voice-assistant run).

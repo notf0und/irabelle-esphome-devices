@@ -155,8 +155,20 @@ void StreamMicrophone::send(std::vector<uint8_t> data) {
       data.data(), data.size(), 0,
       reinterpret_cast<const struct sockaddr *>(&dest_addr_),
       sizeof(dest_addr_));
-  if (sent < 0)
-    ESP_LOGW(TAG, "UDP sendto failed (errno=%d)", errno);
+  if (sent >= 0)
+    return;
+  // Called from the microphone task ~30x/s. While the WiFi TX queue is stalled
+  // (scan, weak signal) lwIP runs out of buffers (ENOMEM) for seconds; logging
+  // every dropped packet floods the logger/API and starves the heap. Drop the
+  // packet silently and log a summary at most every 5 s.
+  int err = errno;
+  this->send_failures_++;
+  uint32_t now = millis();
+  if (now - this->last_failure_log_ >= 5000) {
+    ESP_LOGW(TAG, "UDP sendto failed (errno=%d), %u packets dropped", err, (unsigned) this->send_failures_);
+    this->send_failures_ = 0;
+    this->last_failure_log_ = now;
+  }
 }
 
 }  // namespace stream_microphone
