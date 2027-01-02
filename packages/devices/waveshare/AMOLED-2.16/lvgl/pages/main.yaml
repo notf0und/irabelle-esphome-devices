@@ -27,7 +27,7 @@
                   text_color: 0xFFFFFF
                   text_align: CENTER
                   long_mode: WRAP
-                  text_font: montserrat_26
+                  text_font: text_26
               - label:
                   id: weather_icon
                   x: 100
@@ -79,7 +79,7 @@
                   text_color: 0xFFFFFF
                   text_align: CENTER
                   long_mode: WRAP
-                  text_font: montserrat_24
+                  text_font: text_26
               - line:
                   id: status_line
                   x: 0

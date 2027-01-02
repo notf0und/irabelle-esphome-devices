@@ -57,6 +57,7 @@ void SpeechGateMicrophone::on_audio_(const microphone::AudioCapture &capture) {
     return;
   if (this->restart_.exchange(false)) {
     this->gate_->reset();
+    this->hold_ = 0;
     this->part_len_ = 0;
   }
   const auto *in = reinterpret_cast<const int16_t *>(capture.data.data());
@@ -71,10 +72,14 @@ void SpeechGateMicrophone::on_audio_(const microphone::AudioCapture &capture) {
       break;
     this->part_len_ = 0;
     const bool was_open = this->gate_->is_open();
+    const int hold = this->hold_.exchange(0);
+    if (hold > 0)
+      this->gate_->hold(hold);
     this->gate_->process(this->part_, [this](int16_t *block) {
       this->publish_audio_({reinterpret_cast<uint8_t *>(block), ::gate_logic::BLOCK * sizeof(int16_t)},
                            this->audio_stream_info_);
     });
+    this->early_ = this->gate_->early();
     if (!was_open && this->gate_->is_open())
       this->opened_after_ms_.store(std::max<uint32_t>(1, millis() - this->started_ms_));
   }

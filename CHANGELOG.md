@@ -16,6 +16,16 @@ and `pocket-tts2`.**
   `speech_gate` passes sound on only when somebody speaks up.
 - **The radio gets quieter instead of silent** while you talk, and stays so until the
   answer has ended.
+- **A sound after the wake word**, so you need not look at the screen. It plays when you
+  pause after "Okay Nabu"; when you go straight on with your request it stays quiet. Turn
+  it off with the new `Wake Sound` switch.
+- **"Stop" silences an answer at once**: the second of sound that was already waiting in
+  the speaker is thrown away.
+- **New `Timer Ringing` switch**: on while a timer rings; turn it off to stop the alarm
+  from Home Assistant.
+- **Errors are shown on the screen** in plain words, also when an answer has no sound.
+- **No more squares in the captions**: dashes, curly quotes, accents and Russian letters
+  are shown, and emoji are left out. Request and answer have the same text size.
 - **ESP-SR is gone**, with its models, partition table and USB scripts. The own echo
   canceller is the only front-end. Boards with the old partition table keep working.
 - **The sound settings are fixed now**, so old stored values no longer matter. `Stop Word

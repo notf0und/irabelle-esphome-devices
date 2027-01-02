@@ -105,5 +105,19 @@ int main() {
       if (o.size() < last.size() || o.compare(o.size() - last.size(), last.size(), last)) { EQ(o, last); return 1; }
     }
   }
+  // Nothing that the font would draw as a square; as many words as before.
+  EQ(showable("The fox \u2014 old \u201Cand\u201D wise\u2026 caf\u00E9"), "The fox \u2014 old \u201Cand\u201D wise\u2026 caf\u00E9");
+  EQ(showable("Hi\U0001F389 there \U0001F44D\U0001F3FD ok"), "Hi there \u00B7 ok");
+  EQ(showable("well\u2011known 20\u00A0m\u00B2 \u2264 5"), "well-known 20 m2 <= 5");
+  EQ(showable("\u041F\u0440\u0438\u0432\u0435\u0442 \u65E5\u672C"), "\u041F\u0440\u0438\u0432\u0435\u0442 \u00B7");
+  EQ(showable("cut \xE2\x80"), "cut ");
+  // Request errors: silent when nobody spoke, otherwise one short line of at most two rows.
+  for (const char *c : {"", "stt-no-text-recognized", "duplicate_wake_up_detected", "wake-stream-failed"}) EQ(error_text(c), "");
+  EQ(error_text("stt-stream-failed"), "Speech recognition is not working");
+  EQ(error_text("intent-failed"), "The assistant could not answer");
+  EQ(error_text("intent-busy"), "The assistant is busy, please try again");
+  EQ(error_text("tts-no-sound"), "The answer could not be spoken");
+  EQ(error_text("not-connected"), "No connection to Home Assistant");
+  EQ(error_text("new-code"), "Something went wrong: new-code");
   std::cout << (fails ? "FAILED\n" : "all passed\n"); return fails;
 }

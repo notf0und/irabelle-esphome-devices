@@ -22,6 +22,8 @@ Entities you get in Home Assistant (beyond the standard diagnostics):
 | `assist_satellite.*_assist_satellite` | the voice assistant satellite |
 | `switch.*_wake_word` / `binary_sensor.*_wake_word_listening` | wake word on/off and "is it listening" |
 | `select.*_wake_word` | wake word model/phrase selection |
+| `switch.*_wake_sound` | play a sound when the wake word was heard and you pause after it |
+| `switch.*_timer_ringing` | on while a timer rings; turn it off to stop the alarm |
 | `light.*_display_brightness` | backlight |
 | `sensor.*_battery_level` / `_battery_voltage` / `switch.*_charging_enabled` | battery and charging |
 | `sensor.*_last_reply_stall` | when a spoken reply last went silent halfway, with the Wi-Fi and memory state |
@@ -95,6 +97,9 @@ adjusting, and the answer's own voice could pass for it.
 If you use speaker recognition, enrol the voices again after changing the microphone or
 the gain: the same voice sounds different to it.
 
+The sounds in `sounds/` must be 16-bit FLAC files: the speaker refuses 24-bit ones, and
+only the log says so.
+
 ## Finding problems
 
 For extra controls and readings, add this line under `packages:` in your config:
@@ -130,6 +135,11 @@ to Home Assistant. If you changed the device's `name`, change it in the two
 The same automation tells `pocket-tts2` when you said "Stop", so that it does not go on
 generating a reply nobody hears. Connect `pocket-tts2` to Home Assistant with the
 built-in Wyoming Protocol integration.
+
+The caption font has the Latin and Russian alphabets. For another one, add its glyph set
+to the font `text_26` in the device package and its characters to `in_font()` in
+[`live_captions.h`](../components/live_captions/live_captions.h); anything not in that
+list is left out.
 
 ### Battery band automation
 

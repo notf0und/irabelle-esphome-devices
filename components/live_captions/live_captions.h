@@ -113,6 +113,67 @@ template<typename V> Span block_of(const V &starts, int w, int total) {
   return {starts[i], i + 1 < (int) starts.size() ? starts[i + 1] : total};
 }
 
+// A character the text font (text_26 in the device file) has: GF_Latin_Core and the Russian
+// alphabet. Anything else would be drawn as a square.
+inline bool in_font(uint32_t c) {
+  static constexpr uint16_t HAS[][2] = {
+      {0x20, 0x7E},     {0xA0, 0xA3},     {0xA5, 0xA5},     {0xA7, 0xAB},     {0xAE, 0xB0},     {0xB4, 0xB4},
+      {0xB6, 0xB8},     {0xBA, 0xBB},     {0xBF, 0x107},    {0x10A, 0x113},   {0x116, 0x11B},   {0x11E, 0x123},
+      {0x12A, 0x12B},   {0x12E, 0x131},   {0x139, 0x13E},   {0x141, 0x148},   {0x150, 0x155},   {0x158, 0x15B},
+      {0x15E, 0x161},   {0x164, 0x165},   {0x16A, 0x16B},   {0x16E, 0x17E},   {0x218, 0x21B},   {0x401, 0x401},
+      {0x410, 0x44F},   {0x451, 0x451},   {0x2013, 0x2014}, {0x2018, 0x201A}, {0x201C, 0x201E}, {0x2022, 0x2022},
+      {0x2026, 0x2026}, {0x20AC, 0x20AC}, {0x2122, 0x2122}, {0x2212, 0x2212}};
+  for (const auto &r : HAS)
+    if (c >= r[0] && c <= r[1]) return true;
+  return false;
+}
+
+// The text with look-alikes for what the font lacks, and without emoji. The number of words
+// stays the same, because the captions count them: a word of only emoji becomes a dot.
+inline std::string showable(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  bool dropped = false;
+  size_t word = 0;   // where the current word starts in out
+  auto end_word = [&] {
+    if (dropped && out.size() == word) out += "\u00B7";
+    dropped = false;
+  };
+  for (size_t i = 0; i < s.size();) {
+    const uint8_t b = s[i];
+    size_t n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 0;
+    if (n == 0 || i + n > s.size()) {   // broken, or cut off in the middle
+      i++;
+      continue;
+    }
+    uint32_t c = n == 1 ? b : b & (0xFF >> (n + 1));
+    for (size_t k = 1; k < n; k++) c = (c << 6) | (s[i + k] & 0x3F);
+    const std::string raw = s.substr(i, n);
+    i += n;
+    if (c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F) {
+      end_word();
+      out += n == 1 ? raw : " ";
+      word = out.size();
+    } else if (c == 0x2010 || c == 0x2011) out += "-";
+    else if (c == 0x2012) out += "\u2013";
+    else if (c == 0x2015) out += "\u2014";
+    else if (c == 0x2032) out += "'";
+    else if (c == 0x2033) out += "\"";
+    else if (c == 0x2192) out += "->";
+    else if (c == 0x2248) out += "~";
+    else if (c == 0x2264) out += "<=";
+    else if (c == 0x2265) out += ">=";
+    else if (c == 0xB2 || c == 0xB3) out += (char) ('0' + c - 0xB0);
+    else if (c == 0xBC) out += "1/4";
+    else if (c == 0xBD) out += "1/2";
+    else if (c == 0xBE) out += "3/4";
+    else if (in_font(c)) out += raw;
+    else dropped = true;
+  }
+  end_word();
+  return out;
+}
+
 // LVGL recolor markup uses '#'; a literal one is written twice.
 inline std::string escape(const std::string &s) {
   std::string out;
@@ -140,6 +201,22 @@ inline uint32_t on_black(uint32_t rgb) {
   return out;
 }
 
+// What to show when a request failed. Empty: nothing went wrong that the user should know
+// (nobody spoke, another satellite answered). Codes: Home Assistant's assist_pipeline and
+// ESPHome's voice_assistant.
+inline std::string error_text(const std::string &code) {
+  auto is = [&code](const char *prefix) { return code.rfind(prefix, 0) == 0; };
+  if (code.empty() || code == "stt-no-text-recognized" || is("duplicate") || is("wake")) return "";
+  if (code == "not-connected" || code == "failed-to-start") return "No connection to Home Assistant";
+  if (code == "intent-busy") return "The assistant is busy, please try again";
+  if (code == "timeout") return "That took too long, please try again";
+  if (is("stt-") || is("cloud-")) return "Speech recognition is not working";
+  if (is("intent-")) return "The assistant could not answer";
+  if (is("tts-")) return "The answer could not be spoken";
+  if (is("mic-")) return "Microphone problem, please try again";
+  return "Something went wrong: " + code;
+}
+
 class LiveRequest {
  public:
   // A new interaction. The finished request's id is remembered so a late
@@ -156,7 +233,8 @@ class LiveRequest {
   }
   void close() { open_ = false; }
 
-  void on_live(const std::string &id, const std::string &speaker, const std::string &text, bool is_final) {
+  void on_live(const std::string &id, const std::string &speaker_in, const std::string &text_in, bool is_final) {
+    const std::string speaker = showable(speaker_in), text = showable(text_in);
     if (!open_ || id.empty() || id == last_id_) return;
     if (id_.empty()) id_ = id;      // first request heard after the wake word is ours
     if (id != id_) return;          // another satellite talking at the same time
@@ -173,7 +251,8 @@ class LiveRequest {
   }
 
   // The transcript Home Assistant acted on. Always wins over partials.
-  void set_final(const std::string &text) {
+  void set_final(const std::string &text_in) {
+    const std::string text = showable(text_in);
     if (text.empty()) return;
     text_ = text;
     final_ = true;
@@ -242,7 +321,8 @@ class ReplyCaption {
   const std::string &full_text() const { return full_; }
   const std::string &session() const { return sid_; }   // empty: no timings came (a saved reply)
 
-  void set_full_text(const std::string &t) {
+  void set_full_text(const std::string &text) {
+    const std::string t = showable(text);
     full_ = t;
     fallback_.clear();
     for (const Span &piece : split_pieces_(t)) {
@@ -259,7 +339,7 @@ class ReplyCaption {
 
   // words_csv: start of each word in ms from the phrase start; may cover only the
   // first words (the rest is still being generated) or be empty.
-  void on_caption(const std::string &sid, int index, int start_ms, const std::string &text,
+  void on_caption(const std::string &sid, int index, int start_ms, const std::string &text_in,
                   const std::string &words_csv) {
     if (sid.empty() || index < 0) return;
     // After "Stop" the server goes on with the old reply, sometimes for minutes. A new
@@ -271,6 +351,7 @@ class ReplyCaption {
     }
     if (sid_.empty()) sid_ = sid;
     if (sid != sid_ || index > 200) return;
+    const std::string text = showable(text_in);
     Phrase *p = nullptr;
     for (auto &q : phrases_)
       if (q.index == index) p = &q;

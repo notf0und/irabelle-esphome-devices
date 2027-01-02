@@ -81,6 +81,9 @@ class WaveshareDuplexSpeaker : public speaker::Speaker, public Component {
   // at full volume for up to buffer_duration after the wake word, and speech
   // recognition takes it for the request.
   void duck_queued();
+  // Throws away what is queued right now, so a stopped reply does not play on for up
+  // to buffer_duration. It still counts as played: the mixer waits for those frames.
+  void discard_queued();
 
  protected:
   static void speaker_task(void *params);
@@ -112,6 +115,8 @@ class WaveshareDuplexSpeaker : public speaker::Speaker, public Component {
 
   // Frames still to be played quietly, see duck_queued().
   std::atomic<uint32_t> duck_frames_{0};
+  // Frames still to be thrown away, see discard_queued().
+  std::atomic<uint32_t> discard_frames_{0};
 
 #ifdef USE_AUDIO_DAC
   audio_dac::AudioDac *audio_dac_{nullptr};

@@ -29,6 +29,13 @@ int main(int c, char **v) {
   size_t first = 0; while (!o[first]) first++;
   CHECK(first / BLOCK == 55); CHECK(std::vector<int16_t>(o.end() - 120 * BLOCK, o.end()) == std::vector<int16_t>(in.end() - 120 * BLOCK, in.end()));  // nothing lost or repeated
   g.reset(); o = run(g, tone(10, 5000) + tone(60, 200)); CHECK(!g.is_open());                  // end of the wake word
+  g.reset(); run(g, tone(19, 300)); CHECK(g.early() == gate_logic::PAUSE);                     // wake sound, then speech
+  g.hold(35); run(g, tone(5, 300) + tone(25, 20000)); CHECK(!g.is_open());
+  in = tone(65, 2000); o = run(g, in); CHECK(g.is_open()); CHECK(o.back() == in.back());
+  for (auto s : o) if (s > 15000) { CHECK(!"wake sound left out"); break; }
+  g.reset(); run(g, tone(18, 300)); CHECK(g.early() == gate_logic::UNDECIDED);
+  g.reset(); run(g, tone(5, 5000) + tone(14, 300)); CHECK(g.early() == gate_logic::PAUSE);     // end of the wake word
+  g.reset(); run(g, tone(30, 2000)); CHECK(g.early() == gate_logic::TALKING); CHECK(g.is_open()); // in one go
   g.reset(); o = run(g, tone(400, 300)); CHECK(g.is_open());                                   // soft voice: opens after 6 s
   g.reset(); CHECK(!g.is_open()); o = run(g, tone(30, 300)); CHECK(o[0] == 0 && o.back() == 0); // next request starts closed
   printf(bad ? "%d checks failed\n" : "all passed\n", bad); return bad != 0;

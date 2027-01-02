@@ -164,6 +164,11 @@ globals:
      type: bool
      restore_value: no
      initial_value: 'false'
+   - id: stopped_at_ms           # when the user stopped the request or reply, 0 = not stopped
+     type: uint32_t
+     restore_value: no
+     initial_value: '0'
+
    - id: caption_active          # a TTS response is being captioned
      type: bool
      initial_value: 'false'
@@ -549,6 +554,29 @@ switch:
     turn_off_action:
       - script.execute: stop_wake_word
     lambda: 'return id(wake_word_enabled);'
+  # Stops a ringing timer from Home Assistant. Turning it on rings the screen.
+  - platform: template
+    name: "Timer Ringing"
+    id: ${id}_timer_ringing_switch
+    icon: mdi:timer-alert
+    restore_mode: ALWAYS_OFF
+    lambda: 'return id(timer_ringing);'
+    turn_on_action:
+      - script.execute: start_timer_ringing
+    turn_off_action:
+      - if:
+          condition:
+            lambda: 'return id(timer_ringing);'
+          then:
+            - script.execute: stop_timer_ringing
+  # A short sound after "Okay Nabu", so nobody has to look at the screen.
+  - platform: template
+    name: "Wake Sound"
+    id: ${id}_wake_sound
+    icon: mdi:bell-ring-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
   - platform: gpio
     pin: GPIO46
     name: "Power Amplifier"
@@ -636,6 +664,16 @@ touchscreen:
 
 # Define a font for text display
 font:
+  # What you say and the reply. LVGL's own Montserrat has only plain English letters: dashes,
+  # curly quotes and accents were squares. live_captions.h (in_font) knows what is in here.
+  - file:
+      type: gfonts
+      family: Montserrat
+      weight: 500
+    id: text_26
+    size: 26
+    bpp: 4
+    glyphsets: [GF_Latin_Core, GF_Cyrillic_Core]
   - file: 'gfonts://Playwrite+BR'
     id: gfont_playwrite_br
     size: 24
@@ -1043,6 +1081,7 @@ voice_assistant:
         id(reply_caption).set_layout(layout_for(id(response_text), 460));
         id(live_request).begin();
         id(reply_caption).close();
+        id(stopped_at_ms) = 0;
         id(caption_epoch_valid) = false;
         id(caption_active) = false;
         id(caption_hide_at) = 0;
@@ -1080,7 +1119,13 @@ voice_assistant:
         id(request_being_said) = true;
         id(stop)->set_probability_cutoff(102);   // 0.40; normal_stop_word restores it
     - micro_wake_word.enable_model: stop
-    - lambda: 'id(${id}_speaker)->duck_queued();'   # the mixer cannot reach what is already queued
+    - if:                                          # with the wake sound: done, and this would hide it
+        condition:
+          not:
+            media_player.is_announcing:
+              id: ${id}_media_player
+        then:
+          - lambda: 'id(${id}_speaker)->duck_queued();'   # the mixer cannot reach what is already queued
     - mixer_speaker.apply_ducking:
         id: ${id}_media_speaker
         decibel_reduction: 20   # 30 was inaudible at normal volume
@@ -1130,6 +1175,7 @@ voice_assistant:
         then:
           - script.execute: start_wake_word
     - script.execute: stop_animate_status_line
+    - script.execute: notice_missing_reply
     - lambda: |-
         id(va_active) = false;
         id(live_request).close();
@@ -1221,6 +1267,16 @@ voice_assistant:
  
   on_error:
     - logger.log: 'VOICE_ASSISTANT: on_error'
+    - if:
+        condition:
+          # Not over a reply that is playing, and not after "Stop": that ends things halfway.
+          lambda: |-
+            return !live_captions::error_text(code).empty() && !id(caption_epoch_valid) &&
+                   (id(stopped_at_ms) == 0 || millis() - id(stopped_at_ms) > 15000);
+        then:
+          - script.execute:
+              id: show_error
+              text: !lambda 'return live_captions::error_text(code);'
   
   on_client_connected:
     - logger.log: 'VOICE_ASSISTANT: on_client_connected'
@@ -1251,19 +1307,7 @@ voice_assistant:
 
   on_timer_finished:
     - logger.log: 'VOICE_ASSISTANT: on_timer_finished'
-    - lambda: |-
-        id(timer_ringing) = true;
-        id(timer_active) = true;
-        id(timer_seconds_left) = 0;
-        lv_label_set_text(id(timer_label), "0:00");
-    - mixer_speaker.apply_ducking:
-        id: ${id}_media_speaker
-        decibel_reduction: 20
-        duration: 0.0s
-    - micro_wake_word.enable_model: stop
-    - lvgl.widget.show:
-        id: timer_card
-    - script.execute: ring_timer
+    - script.execute: start_timer_ringing
 
   on_timer_cancelled:
     - logger.log: 'VOICE_ASSISTANT: on_timer_cancelled'
@@ -1361,6 +1405,7 @@ micro_wake_word:
                                 condition:
                                   lambda: 'return wake_word != "Stop";'
                                 then:
+                                  - script.execute: play_wake_sound
                                   - voice_assistant.start:
                                       wake_word: !lambda return wake_word;
                                   - script.execute: wake_display
@@ -1421,6 +1466,8 @@ script:
   # and the voice generator making it, for minutes (automation "Live captions").
   - id: tell_reply_stopped
     then:
+      - lambda: 'id(stopped_at_ms) = std::max<uint32_t>(millis(), 1);'
+      - script.execute: silence_reply
       - if:
           condition:
             lambda: 'return !id(reply_caption).session().empty();'
@@ -1429,6 +1476,105 @@ script:
                 event: esphome.waveshare_reply_stopped
                 data:
                   session: !lambda 'return id(reply_caption).session();'
+
+  # Up to a second of the reply is already queued for the speaker when it is stopped.
+  # Turn that down at once, and throw it away when the reply adds nothing more to it.
+  # Music in the queue goes with it: it skips up to a second.
+  - id: silence_reply
+    mode: restart
+    then:
+      - if:
+          condition:
+            media_player.is_announcing:
+              id: ${id}_media_player
+          then:
+            - lambda: 'id(${id}_speaker)->duck_queued();'
+            - wait_until:
+                condition:
+                  lambda: 'return !id(${id}_announcement_speaker)->is_running();'
+                timeout: 1500ms
+            - delay: 60ms   # the mixer holds another 50 ms
+            - lambda: |-
+                ESP_LOGI("main", "Reply silent %u ms after Stop, %u ms thrown away",
+                         (unsigned) (millis() - id(stopped_at_ms)), (unsigned) id(${id}_speaker)->get_buffered_ms());
+                id(${id}_speaker)->discard_queued();
+
+  # Only when the user pauses: "Okay Nabu, what time is it" in one go needs no sound, and
+  # it would play over the question. Listening has started already, nothing is cut off.
+  - id: play_wake_sound
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_on: ${id}_wake_sound
+          then:
+            # Music: quiet now, and without the second of it that the sound would wait behind.
+            - mixer_speaker.apply_ducking:
+                id: ${id}_media_speaker
+                decibel_reduction: 20
+            - lambda: |-
+                id(${id}_speaker)->discard_queued();
+                id(${id}_request_microphone)->forget_early();
+            - wait_until:
+                condition:
+                  lambda: 'return id(${id}_request_microphone)->early() != gate_logic::UNDECIDED;'
+                timeout: 1s
+            - lambda: |-
+                const auto early = id(${id}_request_microphone)->early();
+                ESP_LOGI("main", "Wake sound: %s", early == gate_logic::PAUSE ? "played" :
+                         early == gate_logic::TALKING ? "not needed, already talking" : "no, not listening");
+                if (early == gate_logic::PAUSE) {
+                  id(${id}_request_microphone)->hold(550);   // 0.4 s of sound, and the start of it
+                  id(${id}_media_player).play_file(id(wake_word_audio), true, false);
+                }
+            # on_end makes the music louder again, but only if listening has started.
+            - delay: 2s
+            - if:
+                condition:
+                  not:
+                    voice_assistant.is_running:
+                then:
+                  - script.execute: unduck_when_quiet
+
+  - id: show_error
+    mode: restart
+    parameters:
+      text: string
+    then:
+      - lambda: |-
+          ESP_LOGW("main", "On screen: %s", text.c_str());
+          id(reply_caption).close();
+          id(caption_active) = false;
+          id(caption_epoch_frames) = id(announcement_frames);
+          id(caption_hide_at) = std::max<uint32_t>(millis() + 6000, 1);
+      - lvgl.label.update:
+          id: response_text
+          text: !lambda 'return live_captions::escape(text);'
+      - lvgl.widget.show:
+          id: response_text
+      - script.execute: wake_display
+
+  # There is an answer, but its sound never came, for example because the voice server is
+  # off. Home Assistant does not report that. A slow server may still start: wait first.
+  - id: notice_missing_reply
+    mode: restart
+    then:
+      - delay: 8s
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  media_player.is_announcing:
+                    id: ${id}_media_player
+              - lambda: |-
+                  return !id(reply_caption).full_text().empty() && id(stopped_at_ms) == 0 &&
+                         !id(caption_epoch_valid) && id(announcement_frames) == id(caption_epoch_frames);
+          then:
+            - script.execute:
+                id: show_error
+                text: !lambda 'return live_captions::error_text("tts-no-sound");'
   - id: normal_stop_word
     then:
       - lambda: |-
@@ -1670,6 +1816,22 @@ script:
           announcement: true
       - lambda: 'id(${id}_media_player).set_playlist_delay_ms(esphome::speaker::AudioPipelineType::ANNOUNCEMENT, 0);'
 
+  - id: start_timer_ringing
+    then:
+      - lambda: |-
+          id(timer_ringing) = true;
+          id(timer_active) = true;
+          id(timer_seconds_left) = 0;
+          lv_label_set_text(id(timer_label), "0:00");
+      - mixer_speaker.apply_ducking:
+          id: ${id}_media_speaker
+          decibel_reduction: 20
+          duration: 0.0s
+      - micro_wake_word.enable_model: stop
+      - lvgl.widget.show:
+          id: timer_card
+      - script.execute: ring_timer
+
   - id: ring_timer
     mode: restart
     then:
@@ -1681,6 +1843,7 @@ script:
   - id: stop_timer_ringing
     then:
       - logger.log: "Stopping timer ringing"
+      - script.stop: ring_timer   # or its 15 minute limit would stop whatever plays then
       - lambda: |-
           id(timer_ringing) = false;
           id(timer_active) = false;

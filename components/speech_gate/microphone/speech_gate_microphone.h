@@ -19,6 +19,11 @@ class SpeechGateMicrophone : public microphone::Microphone, public Component {
   void stop() override;
   void set_source(microphone::Microphone *source) { this->source_ = source; }
   void set_level(float level) { this->level_ = level; }
+  // For the wake sound: forget_early() before listening starts, then early() tells after
+  // 0.3 s whether the user pauses, and hold() keeps that sound from passing for speech.
+  void forget_early() { this->early_ = ::gate_logic::UNDECIDED; }
+  ::gate_logic::Early early() const { return this->early_; }
+  void hold(uint32_t ms) { this->hold_ = ms / 16; }
 
  protected:
   void on_audio_(const microphone::AudioCapture &capture);  // microphone task
@@ -26,6 +31,8 @@ class SpeechGateMicrophone : public microphone::Microphone, public Component {
   microphone::Microphone *source_{nullptr};
   ::gate_logic::Gate *gate_{nullptr};  // PSRAM
   float level_{900.0f};
+  std::atomic<::gate_logic::Early> early_{::gate_logic::UNDECIDED};
+  std::atomic<int> hold_{0};
   std::atomic<bool> active_{false};
   std::atomic<bool> restart_{false};
   std::atomic<uint32_t> opened_after_ms_{0};

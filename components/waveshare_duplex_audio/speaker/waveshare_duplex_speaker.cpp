@@ -144,6 +144,11 @@ void WaveshareDuplexSpeaker::duck_queued() {
     this->duck_frames_.store(this->audio_ring_buffer_->available() / (2 * sizeof(int16_t)));
 }
 
+void WaveshareDuplexSpeaker::discard_queued() {
+  if (this->audio_ring_buffer_ != nullptr)
+    this->discard_frames_.store(this->audio_ring_buffer_->available() / (2 * sizeof(int16_t)));
+}
+
 void WaveshareDuplexSpeaker::set_volume(float volume) {
   this->volume_ = volume;
 #ifdef USE_AUDIO_DAC
@@ -265,6 +270,24 @@ void WaveshareDuplexSpeaker::speaker_task(void *params) {
 
     if (!self->audio_ring_buffer_ || self->audio_ring_buffer_->available() == 0) {
       vTaskDelay(pdMS_TO_TICKS(RING_READ_TIMEOUT_MS));
+      continue;
+    }
+
+    // See discard_queued().
+    uint32_t discard = self->discard_frames_.exchange(0);
+    if (discard > 0) {
+      while (discard > 0) {
+        const size_t got = self->audio_ring_buffer_->read(
+            write_buf.data(), std::min<size_t>(discard * 2 * sizeof(int16_t), buf_bytes), 0);
+        const uint32_t frames = got / (2 * sizeof(int16_t));
+        if (frames == 0) break;
+        discard -= std::min(discard, frames);
+        self->played_frames_.fetch_add(frames, std::memory_order_relaxed);
+        self->audio_output_callback_.call(frames, esp_timer_get_time());
+      }
+      self->duck_frames_.store(0);
+      duck_gain = 1.0f;
+      last_data_ms = millis();
       continue;
     }
 
