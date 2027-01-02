@@ -22,7 +22,7 @@ namespace sh_radio {
 #ifdef USE_PSRAM
 /// STL allocator that keeps the directory lists in PSRAM.
 ///
-/// Internal DRAM is the scarce resource on this board: with WiFi, the ESP-SR
+/// Internal DRAM is the scarce resource on this board: with WiFi, the
 /// wake-word front-end, LVGL and a playing audio pipeline up, the largest free
 /// internal block drops to a few kB. Growing a std::vector of 40 directory entries
 /// there aborted the device (operator new -> bad_alloc -> abort, because ESP-IDF
@@ -207,9 +207,6 @@ class ShRadio : public Component {
   int active_tab() const;
   std::string list_title() const;
   std::string favourites_summary() const;
-  /// One-line model readout for the diagnostic text sensor: what the list page
-  /// *should* be showing (title, status, row count, first rows, active tab).
-  std::string view_report() const;
   /// True while the previous or next page of the current station list is not
   /// resident and should be pulled in the background (request 8: preload).
   bool prefetch_needed() const;
@@ -249,22 +246,14 @@ class ShRadio : public Component {
   /// re-issues the HA hand-off.
   void mark_interrupted();
   void resume_if_interrupted();
+  /// The station kept playing underneath, nothing to ask for.
+  void resume_not_needed();
+  bool interrupted() const { return this->resume_pending_; }
   void next_station();
   void prev_station();
   /// True when the row slot currently holds the station that is playing.
   bool row_is_playing(int row) const;
-  /// Diagnostic: change the hero title (and nothing else) without touching
-  /// playback. Used with the screenshot endpoint to prove that accented glyphs
-  /// actually have ink (compare against a codepoint the font cannot have).
-  void set_hero_name(const std::string &n);
 
-  // ── diagnostics (HA test entities) ───────────────────────────────────────
-  void test_directory(const std::string &spec);
-  /// Test hook: make the next `n` directory GETs fail inside fetch_blocking_(),
-  /// i.e. run the REAL failure bookkeeping (worker retries once, pump reports the
-  /// error, spinner must clear, error banner must appear). Used to verify the
-  /// failure path without an aircraft-mode switch on the router.
-  void test_fail_fetches(int n) { this->test_fail_left_ = n; }
 
   Trigger<> *get_updated_trigger() { return &this->updated_trigger_; }
   /// Fired for EVERY station start: the YAML calls HA's `media_player.play_media`
@@ -398,8 +387,6 @@ class ShRadio : public Component {
   /// A new view was selected while a request was in flight; when the current one
   /// lands, pump_async_fetch_() starts this request from the then-current view.
   bool fetch_pending_{false};
-  /// Test-only: number of remaining GETs to fail on purpose (see test_fail_fetches).
-  int test_fail_left_{0};
   TaskHandle_t fetch_task_handle_{nullptr};
   // Prefetch pacing/backoff (see prefetch_needed() and loop()).
   uint32_t last_prefetch_ms_{0};

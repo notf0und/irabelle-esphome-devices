@@ -13,7 +13,5 @@ packages:
   # @main = track this repository. Pin a tag, e.g. @v1.0.0, for a fixed build.
   device: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/waveshare-amoled-216.yaml@main
 
-  # Optional: expose the AEC/AFE tuning knobs and audio diagnostics as HA
-  # entities (hidden by default - the device runs with the same
-  # tuned defaults either way).
-  # advanced_audio: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/advanced-audio.yaml@main
+  # Optional: tools for finding problems (microphone recording, memory and CPU use).
+  # debug_tools: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/debug.yaml@main

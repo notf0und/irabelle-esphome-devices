@@ -139,6 +139,11 @@ uint32_t WaveshareDuplexSpeaker::get_buffered_ms() const {
   return (uint32_t) (this->audio_ring_buffer_->available() / bytes_per_ms);
 }
 
+void WaveshareDuplexSpeaker::duck_queued() {
+  if (this->audio_ring_buffer_ != nullptr)
+    this->duck_frames_.store(this->audio_ring_buffer_->available() / (2 * sizeof(int16_t)));
+}
+
 void WaveshareDuplexSpeaker::set_volume(float volume) {
   this->volume_ = volume;
 #ifdef USE_AUDIO_DAC
@@ -239,6 +244,7 @@ void WaveshareDuplexSpeaker::speaker_task(void *params) {
 
   uint32_t last_data_ms  = millis();
   bool     timed_out     = false;
+  float    duck_gain     = 1.0f;
 
   while (true) {
     uint32_t bits = xEventGroupGetBits(self->event_group_);
@@ -283,47 +289,22 @@ void WaveshareDuplexSpeaker::speaker_task(void *params) {
       }
     }
 
-    // Push AEC reference AFTER volume scaling, BEFORE DMA write.
-    // At TTS onset init_aec_ref() pre-fills AEC_ADVANCE zeros so the mic task
-    // always reads a reference that leads the acoustic echo by the right amount,
-    // giving NLMS a causal (non-negative) tap to converge on (~418 samples).
-    {
-      const int16_t *stereo = reinterpret_cast<const int16_t *>(write_buf.data());
-      const size_t frames   = bytes_read / (2 * sizeof(int16_t));
-      float rms_ref = 0.0f;
-      const size_t n = (frames <= 320) ? frames : 320;
-      for (size_t i = 0; i < n; ++i) {
-        float s = (float) stereo[i * 2];
-        rms_ref += s * s;
+    // See duck_queued(). Going down takes 10 ms so that it does not click. Coming
+    // back is immediate: the sound that follows was already lowered by the mixer.
+    const uint32_t duck = self->duck_frames_.load();
+    if (duck > 0) {
+      int16_t *s = reinterpret_cast<int16_t *>(write_buf.data());
+      const uint32_t n = std::min<uint32_t>(duck, bytes_read / (2 * sizeof(int16_t)));
+      const float step = 0.9f * 100.0f / sample_rate;
+      for (uint32_t i = 0; i < n; ++i) {
+        duck_gain = std::max(0.1f, duck_gain - step);
+        s[i * 2] = (int16_t) (s[i * 2] * duck_gain);
+        s[i * 2 + 1] = (int16_t) (s[i * 2 + 1] * duck_gain);
       }
-      rms_ref = sqrtf(rms_ref / n);
-
-      static bool spk_was_silent = true;
-      static int  silence_chunks = 0;
-      if (spk_was_silent && rms_ref > 200.0f) {
-        // Pre-fill AEC_ADVANCE zeros, then arm the write pointer, so the
-        // software reference leads the echo (only used when AEC Ref Source is
-        // "software"; the default hardware reference needs none of this).
-        self->parent_->init_aec_ref();
-        ESP_LOGD(SPK_TAG, "TTS onset: RMS=%.0f (software AEC ref armed)", rms_ref);
-        spk_was_silent  = false;
-        silence_chunks  = 0;
-      } else if (!spk_was_silent) {
-        if (rms_ref < 50.0f) {
-          // Require ~450 ms of continuous silence before declaring TTS over.
-          // This prevents inter-word pauses from triggering a spurious reset.
-          if (++silence_chunks >= 30) {
-            spk_was_silent = true;
-            silence_chunks = 0;
-          }
-        } else {
-          silence_chunks = 0;  // non-silent chunk resets the hold-off
-        }
-      }
-
-      // Always push current chunk (zeros during silence are correct — mic
-      // should get silence reference when no audio is playing).
-      self->parent_->push_aec_ref(stereo, frames);
+      // If duck_queued() was called again meanwhile, its new count stays.
+      uint32_t expected = duck;
+      self->duck_frames_.compare_exchange_strong(expected, duck - n);
+      if (duck == n) duck_gain = 1.0f;
     }
 
     // Write to I2S — the channel is always enabled by the parent.

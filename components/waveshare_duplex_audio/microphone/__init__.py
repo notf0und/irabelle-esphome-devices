@@ -11,13 +11,6 @@ AUTO_LOAD = ["microphone"]
 
 CONF_WAVESHARE_DUPLEX_AUDIO_ID = "waveshare_duplex_audio_id"
 CONF_AEC_GAIN = "aec_gain"
-CONF_AEC_NLP = "aec_nlp"
-
-NLP_LEVELS = {
-    "normal": 0,
-    "aggressive": 1,
-    "very_aggressive": 2,
-}
 
 WaveshareDuplexMicrophone = waveshare_duplex_audio_ns.class_(
     "WaveshareDuplexMicrophone",
@@ -45,8 +38,7 @@ CONFIG_SCHEMA = cv.All(
         cv.Optional(CONF_BITS_PER_SAMPLE, default=16): cv.int_range(16, 16),
         cv.Optional(CONF_NUM_CHANNELS, default=1): cv.int_range(1, 1),
         cv.Optional(CONF_SAMPLE_RATE, default=16000): cv.int_range(8000, 48000),
-        cv.Optional(CONF_AEC_GAIN, default=5.0): cv.float_range(0.0, 100.0),
-        cv.Optional(CONF_AEC_NLP, default="aggressive"): cv.one_of(*NLP_LEVELS),
+        cv.Optional(CONF_AEC_GAIN, default=14.0): cv.float_range(0.0, 100.0),
     }).extend(cv.COMPONENT_SCHEMA),
     _set_stream_limits,
 )
@@ -63,4 +55,3 @@ async def to_code(config):
     # decimates down to this rate before anything downstream sees it.
     cg.add(var.set_output_sample_rate(config[CONF_SAMPLE_RATE]))
     cg.add(var.set_aec_gain(config[CONF_AEC_GAIN]))
-    cg.add(var.set_aec_nlp(NLP_LEVELS[config[CONF_AEC_NLP]]))

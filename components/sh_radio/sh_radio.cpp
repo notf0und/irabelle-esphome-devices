@@ -537,15 +537,6 @@ void ShRadio::fetch_task_(void *arg) {
 }
 
 bool ShRadio::fetch_blocking_() {
-  // Test hook (see test_fail_fetches): fail exactly like an unreachable host, so
-  // the whole failure path (retry, status, error banner, spinner clearing) runs
-  // for real. Never armed in normal operation.
-  if (this->test_fail_left_ > 0) {
-    this->test_fail_left_--;
-    this->fetch_why_ = "Injected failure (test)";
-    ESP_LOGW(TAG, "Test hook: failing this directory GET on purpose (%d left)", this->test_fail_left_);
-    return false;
-  }
   // The body buffer lives in PSRAM (megabytes free) instead of the internal DRAM
   // heap, which is down to a few tens of kB on this device once WiFi, the wake
   // word front-end, LVGL and the audio pipeline are up. FETCH_BUF_BYTES must
@@ -1144,48 +1135,6 @@ void ShRadio::row_star_click(int row) {
   this->updated_trigger_.trigger();
 }
 
-std::string ShRadio::view_report() const {
-  std::string s = this->list_title();
-  s += " / ";
-  s += this->status();
-  s += " / rows=";
-  s += std::to_string((int) this->view_().size());
-  s += " total=";
-  s += std::to_string(this->total_rows_);
-  s += " tab=";
-  s += std::to_string(this->active_tab());
-  s += " err=";
-  s += this->fetch_error_ ? "1" : "0";
-  s += " kind=";
-  switch (this->kind_) {
-    case ListKind::STATIONS:
-      s += "stations";
-      break;
-    case ListKind::FAVOURITES:
-      s += "favourites";
-      break;
-    case ListKind::COUNTRIES:
-      s += "countries";
-      break;
-    case ListKind::TAGS:
-      s += "tags";
-      break;
-    default:
-      s += "languages";
-      break;
-  }
-  for (int r = 0; r < 3; r++) {
-    const auto *st = this->at_(this->row_index(r));
-    if (st == nullptr)
-      break;
-    s += " | ";
-    s += st->name;
-  }
-  if (s.size() > 240)
-    s.resize(240);
-  return s;
-}
-
 std::string ShRadio::favourites_summary() const {
   if (this->favourites_.empty())
     return "0 favourites";
@@ -1295,14 +1244,6 @@ void ShRadio::play_absolute_(int abs) {
   this->updated_trigger_.trigger();  // loop() prefetch pulls the window
 }
 
-void ShRadio::set_hero_name(const std::string &n) {
-  this->now_playing_ = n;
-  this->now_sub_ = "font test";
-  this->status_ = "Font test";
-  ESP_LOGI(TAG, "Hero text test: '%s'", n.c_str());
-  this->updated_trigger_.trigger();
-}
-
 bool ShRadio::row_is_playing(int row) const {
   const auto *s = this->at_(this->row_index(row));
   if (s == nullptr)
@@ -1397,6 +1338,12 @@ void ShRadio::resume_if_interrupted() {
   this->request_ha_playback_();
 }
 
+void ShRadio::resume_not_needed() {
+  if (this->resume_pending_)
+    ESP_LOGI(TAG, "Wake word done: the station kept playing");
+  this->resume_pending_ = false;
+}
+
 void ShRadio::next_station() {
   if (this->kind_ == ListKind::COUNTRIES || this->kind_ == ListKind::TAGS ||
       this->kind_ == ListKind::LANGUAGES)
@@ -1442,36 +1389,6 @@ void ShRadio::prev_station() {
 }
 
 // ── diagnostics ─────────────────────────────────────────────────────────────
-
-void ShRadio::test_directory(const std::string &spec) {
-  this->window_request_ = false;
-  if (spec == "countries") {
-    this->picker_valid_ = false;
-    this->show_picker_(ListKind::COUNTRIES, "countries");
-  } else if (spec == "tags") {
-    this->picker_valid_ = false;
-    this->show_picker_(ListKind::TAGS, "categories");
-  } else if (spec == "languages") {
-    this->picker_valid_ = false;
-    this->show_picker_(ListKind::LANGUAGES, "languages");
-  } else if (spec == "popular") {
-    this->start_station_view_(BrowseMode::POPULAR, "", "Popular", 0);
-  } else if (spec.rfind("country ", 0) == 0) {
-    const std::string code = upper_ascii(spec.substr(8));
-    this->start_station_view_(BrowseMode::COUNTRY, code, code, this->picker_count_for_(code));
-  } else if (spec.rfind("tag ", 0) == 0) {
-    const std::string tag = spec.substr(4);
-    this->start_station_view_(BrowseMode::TAG, tag, tag, this->picker_count_for_(tag));
-  } else if (spec.rfind("language ", 0) == 0) {
-    const std::string lang = spec.substr(9);
-    this->start_station_view_(BrowseMode::LANGUAGE, lang, lang, this->picker_count_for_(lang));
-  } else {
-    ESP_LOGW(TAG, "Unknown test directory spec '%s'", spec.c_str());
-    return;
-  }
-  ESP_LOGI(TAG, "Test directory -> %s", spec.c_str());
-  this->updated_trigger_.trigger();
-}
 
 // ── favourites persistence ──────────────────────────────────────────────────
 //

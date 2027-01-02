@@ -1,0 +1,255 @@
+# Tools for finding problems on the Waveshare AMOLED 2.16. Off by default: the screen
+# needs none of this. Changes made with these controls are lost when it restarts.
+
+esphome:
+  on_boot:
+    - priority: 390
+      then:
+        - lambda: |-
+            id(${id}_microphone)->add_tap_callback(
+                [](const std::vector<uint8_t> &d) { id(${id}_tap_stream).send(d); });
+
+debug:
+  update_interval: 15s
+
+# Raw microphone/reference sound, see the "Mic Debug Tap" select.
+stream_microphone:
+  - id: ${id}_tap_stream
+    entity_prefix: Mic Tap
+    ip_address: ${stream_ip}
+    port: 5007
+    gain_factor: 1
+
+switch:
+  # Diagnostics: log per-task CPU usage every 10 s (FreeRTOS run-time stats).
+  - platform: template
+    name: CPU Stats Log
+    id: ${id}_cpu_stats_log
+    entity_category: diagnostic
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    icon: mdi:cpu-64-bit
+    turn_on_action:
+      - lambda: 'id(${id}_microphone)->set_cpu_stats(true);'
+    turn_off_action:
+      - lambda: 'id(${id}_microphone)->set_cpu_stats(false);'
+
+number:
+
+  - platform: template
+    name: "AEC Gain"
+    id: ${id}_aec_gain
+    entity_category: config
+    icon: mdi:volume-high
+    min_value: 0.0
+    max_value: 80.0
+    step: 0.5
+    mode: slider
+    set_action:
+      then:
+        - lambda: 'id(${id}_microphone)->set_aec_gain(x);'
+    lambda: 'return id(${id}_microphone)->get_aec_gain();'
+
+select:
+  # Diagnostics: two raw mic/reference slots (int16 stereo @ 16 kHz) as UDP to
+  # the "Mic Tap" address (port 5007), for offline AEC tuning. Skips packets while internal RAM
+  # is low.
+  - platform: template
+    name: "Mic Debug Tap"
+    id: ${id}_mic_debug_tap
+    entity_category: diagnostic
+    icon: mdi:waveform
+    optimistic: true
+    restore_value: false
+    options: ["off", "mic1+ref", "mic2+ref", "mic1+mic2"]
+    initial_option: "off"
+    set_action:
+      - lambda: |-
+          int mode = 0;
+          if (x == "mic1+ref") mode = 1;
+          else if (x == "mic2+ref") mode = 2;
+          else if (x == "mic1+mic2") mode = 3;
+          id(${id}_microphone)->set_debug_tap(mode);
+
+  - platform: template
+    name: "AEC Mic Mode"
+    id: ${id}_aec_mic_mode
+    entity_category: config
+    icon: mdi:microphone-message
+    optimistic: true
+    options:
+      - "mic1"
+      - "mic2"
+    initial_option: "mic2"
+    set_action:
+      then:
+        - lambda: |-
+            id(${id}_microphone)->set_mic_mode(x == "mic1" ? 0 : 1);
+
+sensor:
+  # Radio redesign diagnostics: heap headroom while flipping between stations.
+  # (Min Free is the low-water mark since boot — the useful one for spotting a
+  # leak or an OOM that would look like a lock-up.)
+  - platform: debug
+    free:
+      name: "Heap Free"
+    block:
+      name: "Heap Max Block"
+    min_free:
+      name: "Heap Min Free"
+    psram:
+      name: "PSRAM Free"
+    loop_time:
+      name: "Main Loop Time"
+
+  # PSRAM largest contiguous block. The media pipeline's big buffers come from
+  # PSRAM, so this is the number that has to stay above the next allocation.
+  - platform: template
+    name: "PSRAM Max Block"
+    id: ${id}_psram_max_block
+    unit_of_measurement: "B"
+    entity_category: diagnostic
+    icon: mdi:memory
+    update_interval: 5s
+    lambda: 'return (float) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);'
+
+  - platform: template
+    name: "AEC In RMS"
+    id: ${id}_aec_in_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:sine-wave
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_aec_in_rms();'
+
+  - platform: template
+    name: "AEC Out RMS"
+    id: ${id}_aec_out_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:sine-wave
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_aec_out_rms();'
+
+  - platform: template
+    name: "AEC Suppress dB"
+    id: ${id}_aec_suppress_db
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:ear-hearing
+    unit_of_measurement: "dB"
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 1
+    lambda: 'return id(${id}_microphone)->get_aec_suppress_db();'
+
+  # Raw ES7210 TDM slot levels. Slot order on this board is MIC1, MIC3, MIC2,
+  # MIC4 — so "Mic Ch1 RMS" (MIC3) is the on-board hardware echo reference.
+  # During playback it should rise with the speaker; when nothing plays it
+  # should sit near the noise floor. If it does NOT track playback, the
+  # hardware reference path is not wired/selected as expected.
+
+  - platform: template
+    name: "Mic Listeners"
+    id: ${id}_mic_listeners
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:account-multiple
+    update_interval: 2s
+    accuracy_decimals: 0
+    filters:
+      - delta: 1
+    lambda: 'return (float)id(${id}_microphone)->get_active_listeners();'
+
+  - platform: template
+    name: "Mic Ch0 RMS (MIC1)"
+    id: ${id}_ch0_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:microphone
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_ch_rms(0);'
+
+  - platform: template
+    name: "Mic Ch1 RMS (MIC3 ref)"
+    id: ${id}_ch1_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:music-note-eighth
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_ch_rms(1);'
+
+  - platform: template
+    name: "Mic Ch2 RMS (MIC2)"
+    id: ${id}_ch2_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:microphone
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_ch_rms(2);'
+
+  # I2S RX plumbing counters. rx_frames must climb (~62/s at 16 kHz with
+  # 1024-sample TDM reads); rx_empty climbing means the ADC is not clocking
+  # data out. tdm: 1 = ES7210 switched to TDM 4-slot, -1 = switch failed.
+
+  - platform: template
+    name: "Mic Ch3 RMS (MIC4)"
+    id: ${id}_ch3_rms
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:microphone
+    update_interval: 1s
+    filters:
+      - delta: 5
+    accuracy_decimals: 0
+    lambda: 'return id(${id}_microphone)->get_ch_rms(3);'
+
+  - platform: template
+    name: "Mic RX Frames"
+    id: ${id}_rx_frames
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:counter
+    update_interval: 5s
+    filters:
+      - delta: 10
+    accuracy_decimals: 0
+    lambda: 'return (float)id(${id}_microphone)->get_rx_frames();'
+
+  - platform: template
+    name: "Mic RX Empty"
+    id: ${id}_rx_empty
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:counter
+    update_interval: 5s
+    filters:
+      - delta: 1
+    accuracy_decimals: 0
+    lambda: 'return (float)id(${id}_microphone)->get_rx_empty();'
+
+  - platform: template
+    name: "Mic TDM Mode"
+    id: ${id}_tdm_mode
+    entity_category: diagnostic
+    internal: true
+    icon: mdi:format-horizontal-align-center
+    update_interval: 5s
+    accuracy_decimals: 0
+    lambda: 'return (float)id(${id}_microphone)->get_tdm_state();'

@@ -14,18 +14,11 @@ Both channels are enabled immediately so the microphone clock is always
 present, fixing the "wake word only works after media player plays" issue.
 """
 
-import os
-
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_SAMPLE_RATE
 from esphome.components import i2c
 from esphome.components.esp32 import include_builtin_idf_component
-
-try:
-    from esphome.components.esp32 import require_libc_picolibc_newlib_compat
-except ImportError:  # older ESPHome (ESP-IDF 5): newlib is the default there
-    require_libc_picolibc_newlib_compat = None
 
 CODEOWNERS = []
 MULTI_CONF = True
@@ -61,26 +54,12 @@ CONFIG_SCHEMA = (
 )
 
 
-# scripts/pack-models.sh --emit-blob drops the packed ESP-SR models next to
-# this component; compiling that file in makes the mic front-end able to load
-# them with srmodel_load() when no "model" partition exists.
-_EMBEDDED_BLOB = os.path.join(os.path.dirname(os.path.realpath(__file__)), "srmodels_blob.cpp")
-
-
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     await i2c.register_i2c_device(var, config)
     # ESPHome leaves the I2S driver out of the build unless a component asks for it.
     include_builtin_idf_component("esp_driver_i2s")
-    # esp-sr ships libraries prebuilt against newlib; on ESP-IDF 6 (picolibc) they
-    # fail to link ("undefined reference to __getreent") without this.
-    if require_libc_picolibc_newlib_compat is not None:
-        require_libc_picolibc_newlib_compat()
-
-    if os.path.exists(_EMBEDDED_BLOB):
-        cg.add_define("USE_SRMODELS_BLOB")
-
     cg.add(var.set_mclk_pin(config[CONF_MCLK_PIN]))
     cg.add(var.set_bclk_pin(config[CONF_BCLK_PIN]))
     cg.add(var.set_lrck_pin(config[CONF_LRCK_PIN]))

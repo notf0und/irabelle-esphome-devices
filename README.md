@@ -106,7 +106,7 @@ checklist for anything added here) is in [`docs/maintenance.md`](docs/maintenanc
 components/                 custom ESPHome components used by the devices
 packages/common/            shared wifi / api / ota / logger / time packages
 packages/devices/           hardware definitions (Waveshare, GL-S10)
-devices/waveshare-amoled-216/   device package + advanced audio + partitions + models + sounds + scripts
+devices/waveshare-amoled-216/   device package + debug tools + sounds
 devices/gl-s10/             device package
 examples/                   copy-paste configs for your ESPHome directory
 docs/                       per-device first-flash and HA guides
@@ -129,14 +129,13 @@ Audio pipeline highlights:
 - Say "Stop" at any point of an answer to end it. Other sounds do not interrupt it.
 - While you are making a request, "Stop" cancels only when it is said on its own, so
   "tell me a story" is not cut off.
-- The ESP-SR AFE (`fd` canceller, optional NSNet2 noise suppression from an
-  optional `model` partition) is still there as an alternative: `Audio Frontend`.
+- Quiet voices or music in the background do not end your request.
 
 Extra features documented in [its guide](docs/waveshare-amoled-216.md):
 live captions with the spoken word highlighted,
 internet radio app, microphone streaming to a TCP host, LVGL screenshot
 endpoint (`http://<ip>:8080/screenshot`), battery band automation, and the
-optional AEC/AFE tuning entity package.
+optional debug package.
 
 ### GL-S10 Bluetooth proxy
 

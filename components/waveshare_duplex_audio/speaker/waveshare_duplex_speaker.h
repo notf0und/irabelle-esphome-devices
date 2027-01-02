@@ -76,6 +76,11 @@ class WaveshareDuplexSpeaker : public speaker::Speaker, public Component {
   // ring (buffer_duration, 1000 ms) before the DAC runs out — so the caption
   // uses this to hold the text until the queued tail has actually been played.
   uint32_t get_buffered_ms() const;
+  // Plays what is queued right now at a tenth of its level (-20 dB). The mixer
+  // only ducks sound that is not in the ring yet, so without this the music stays
+  // at full volume for up to buffer_duration after the wake word, and speech
+  // recognition takes it for the request.
+  void duck_queued();
 
  protected:
   static void speaker_task(void *params);
@@ -104,6 +109,9 @@ class WaveshareDuplexSpeaker : public speaker::Speaker, public Component {
   // Monotonic DAC frame counter — see get_played_frames(). Written by the
   // speaker task, read from the main loop (caption sync), hence the atomic.
   std::atomic<uint64_t> played_frames_{0};
+
+  // Frames still to be played quietly, see duck_queued().
+  std::atomic<uint32_t> duck_frames_{0};
 
 #ifdef USE_AUDIO_DAC
   audio_dac::AudioDac *audio_dac_{nullptr};

@@ -231,6 +231,7 @@ class ReplyCaption {
   }
   void close() {
     open_ = false;
+    remember_(sid_);
     sid_.clear();
     PVector<Phrase>().swap(phrases_);   // gives the memory back, clear() would not
     fallback_.clear();
@@ -239,6 +240,7 @@ class ReplyCaption {
   }
   bool timed() const { return !phrases_.empty(); }
   const std::string &full_text() const { return full_; }
+  const std::string &session() const { return sid_; }   // empty: no timings came (a saved reply)
 
   void set_full_text(const std::string &t) {
     full_ = t;
@@ -259,9 +261,16 @@ class ReplyCaption {
   // first words (the rest is still being generated) or be empty.
   void on_caption(const std::string &sid, int index, int start_ms, const std::string &text,
                   const std::string &words_csv) {
-    if (!open_ || sid.empty() || index < 0 || index > 200) return;
+    if (sid.empty() || index < 0) return;
+    // After "Stop" the server goes on with the old reply, sometimes for minutes. A new
+    // reply must not take those captions for its own: it starts at phrase 0, with a
+    // session that was not seen before.
+    if (!open_ || (sid_.empty() && (index != 0 || seen_(sid)))) {
+      remember_(sid);
+      return;
+    }
     if (sid_.empty()) sid_ = sid;
-    if (sid != sid_) return;
+    if (sid != sid_ || index > 200) return;
     Phrase *p = nullptr;
     for (auto &q : phrases_)
       if (q.index == index) p = &q;
@@ -378,8 +387,19 @@ class ReplyCaption {
     return out;
   }
 
+  bool seen_(const std::string &sid) const {
+    return std::find(std::begin(old_), std::end(old_), sid) != std::end(old_);
+  }
+  void remember_(const std::string &sid) {
+    if (sid.empty() || seen_(sid)) return;
+    old_[old_at_] = sid;
+    old_at_ = (old_at_ + 1) % 4;
+  }
+
   Layout layout_;
   std::string sid_, full_;
+  std::string old_[4];   // sessions of earlier replies
+  int old_at_{0};
   PVector<Phrase> phrases_;
   std::vector<Span> fallback_;
   int last_phrase_{-2}, last_word_{-2};

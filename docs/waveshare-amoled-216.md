@@ -8,8 +8,7 @@ A full-duplex voice satellite for Home Assistant Assist:
 - **Speaker**: ES8311 DAC + 3 W amplifier. Both directions share one I2S port,
   which lets the wake word keep listening while the answer plays.
 - **Audio front-end**: its own echo canceller fed by the second microphone and the
-  hardware reference, so "Stop" is heard over an answer. The ESP-SR AFE, with
-  optional NSNet2 noise suppression from a flash partition, can be selected instead.
+  hardware reference, so "Stop" is heard over an answer.
 - **Display**: 2.16" 480×480 AMOLED with a custom LVGL UI (clock, weather, apps,
   settings, internet radio, volume overlay).
 - **Power**: AXP2101 PMU with charger defaults that match the vendor firmware, a
@@ -23,8 +22,6 @@ Entities you get in Home Assistant (beyond the standard diagnostics):
 | `assist_satellite.*_assist_satellite` | the voice assistant satellite |
 | `switch.*_wake_word` / `binary_sensor.*_wake_word_listening` | wake word on/off and "is it listening" |
 | `select.*_wake_word` | wake word model/phrase selection |
-| `number.*_stop_word_cutoff` | how easily "stop" is recognised (lower = more easily) |
-| `number.*_mic_analog_gain` | ES7210 analog PGA (input level) |
 | `light.*_display_brightness` | backlight |
 | `sensor.*_battery_level` / `_battery_voltage` / `switch.*_charging_enabled` | battery and charging |
 | `sensor.*_last_reply_stall` | when a spoken reply last went silent halfway, with the Wi-Fi and memory state |
@@ -61,7 +58,8 @@ After it, everything is OTA. Either:
   ```
 
 Boards installed with v1.1.0 or older have a custom partition table with a `model`
-partition. Nothing has to be done: they keep it, and OTA updates work as before.
+partition, which nothing uses any more. Nothing has to be done: they keep it, and OTA
+updates work as before.
 
 ### Verify
 
@@ -79,49 +77,35 @@ esphome logs your-device.yaml --device <ip>
 OTA only: reinstall from the dashboard, or `esphome upload <file>.yaml`. Your WiFi
 credentials and settings survive.
 
-## Tuning the audio front-end
+## Sound settings
 
-The device ships with the tuned defaults:
+They are fixed in the device package, and there is nothing to set after installing:
 
-| Setting | Default | Why |
-|---------|---------|-----|
-| `Audio Frontend` | `echo canceller` | hears "Stop" over an answer more often than the ESP-SR one |
-| `AEC Mic Mode` | `mic2` | the speaker reaches it with less distortion |
-| `Mic Analog Gain` | 18 dB | at 30 dB the speaker clipped the microphone, which no canceller can repair |
-| `AEC Gain` | 14 | makes up for the lower input gain |
-| `Stop Word Cutoff` | 0.15 | while an answer plays; 0.40 is used while you make a request |
-| `Barge-in Level` | 5000 | off in practice: any sound could end an answer. 200 brings it back |
+| Setting | Value | Why |
+|---------|-------|-----|
+| Microphone | the second one | the speaker reaches it with less distortion |
+| Input gain | 18 dB | at 30 dB the speaker clipped the microphone, which no canceller can repair |
+| Gain after the echo canceller | 14 | makes up for the lower input gain |
+| "Stop" cutoff | 0.15 | while an answer plays; 0.40 is used while you make a request |
+| `speech_gate` level | 600 | raise it if voices in another room still end up in your request |
 
-**`AEC Gain` and `Stop Word Cutoff` are remembered on the device**, so a board that ran
-an older version keeps its old values until you change them: set them to 14 and 0.15
-once.
+In the first 2 seconds of an answer "Stop" is ignored: the echo canceller is still
+adjusting, and the answer's own voice could pass for it.
 
-If you use speaker recognition, enrol the voices again after changing the microphone,
-the gain or the front-end: the same voice sounds different to it.
+If you use speaker recognition, enrol the voices again after changing the microphone or
+the gain: the same voice sounds different to it.
 
-Everything is readable/writable from Home Assistant if you include the extra
-package — add this line under `packages:` in your config:
+## Finding problems
+
+For extra controls and readings, add this line under `packages:` in your config:
 
 ```yaml
-  advanced_audio: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/advanced-audio.yaml@main
+  debug_tools: github://notf0und/irabelle-esphome-devices/devices/waveshare-amoled-216/debug.yaml@main
 ```
 
-That exposes:
-
-- `AEC Gain`, `AEC NLP Level`, `AEC Mode`, `AEC Filter Length`, `AEC Ref Source`,
-  `AFE Type`, `AFE NS`, `AFE AGC`, `Barge-in Level`
-- diagnostics: `AEC In/Out RMS`, `AEC Suppress dB`, `AEC Ref Fill`,
-  `Mic Ch0..3 RMS`, `Mic RX Frames/Empty`, `Mic TDM Mode`, `AFE Models`,
-  `AFE Type Active`, `Audio Frontend Active`
-- `AEC Test Tone` button (4 s 1 kHz straight into the I2S output) — the fastest
-  way to check the echo path.
-
-`AFE Type = vc` is refused on purpose: it crashes ESP-SR on this hardware.
-
-The device package itself has the tools used for that tuning, all off by default:
-`Mic Debug Tap` (raw microphone + reference over UDP, port 5007), `CPU Stats Log`,
-and `Stop Word Test` with `Test Inject Level`, which mixes a synthetic "Stop." into
-the microphone signal to check that it is still heard over the speaker.
+It adds `Mic Debug Tap` (raw microphone + reference over UDP, port 5007), `CPU Stats
+Log`, `AEC Gain`, `AEC Mic Mode`, and memory and microphone levels. Changes made with
+them are lost at a restart. Take the line out again afterwards: it costs memory and CPU.
 
 ## Optional extras
 
@@ -143,8 +127,9 @@ Then add the automation in
 to Home Assistant. If you changed the device's `name`, change it in the two
 `esphome.waveshare_amoled_216_...` actions too.
 
-`Caption Lead` moves the text if it runs ahead of or behind the voice; 0 should be
-right.
+The same automation tells `pocket-tts2` when you said "Stop", so that it does not go on
+generating a reply nobody hears. Connect `pocket-tts2` to Home Assistant with the
+built-in Wyoming Protocol integration.
 
 ### Battery band automation
 
@@ -172,67 +157,36 @@ The radios app plays stream URLs on the device itself. Two gotchas:
   option **“Allow the device to make Home Assistant service calls”** for this
   device (off by default). The radio app uses that for some stations.
 
-### ESP-SR noise suppression
-
-Not needed, and not recommended: it clipped words and hurt speech recognition. It only
-works with `Audio Frontend` set to `afe`, and it is the only thing that needs a custom
-partition table, with a 2 MB `model` partition at `0xD90000`. To try it:
-
-1. Copy [`partitions.csv`](../devices/waveshare-amoled-216/partitions.csv) next to your
-   device YAML and add this to it:
-
-   ```yaml
-   esp32:
-     partitions: partitions.csv
-   ```
-
-2. Flash the factory image over USB, as in [First flash](#first-flash-once-per-board).
-3. Then, always **after** the factory image, write the
-   [models](https://raw.githubusercontent.com/notf0und/irabelle-esphome-devices/main/devices/waveshare-amoled-216/srmodels.bin):
-
-   ```bash
-   esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
-     write-flash 0xD90000 srmodels.bin
-   ```
-
-4. Set `Audio Frontend` to `afe`, and `AFE NS` to `nsnet` (advanced audio package).
-   The log must say `AFE: loaded esp-sr models from the 'model' partition`.
-
 ### Screenshot
 
 `curl -o screen.jpg http://<device-ip>:8080/screenshot`. Only meaningful right
-after a full-screen refresh (LVGL renders partial frames); the UI has a
-`Radio Test Redraw` button that forces one when you need to capture.
+after a full-screen refresh (LVGL renders partial frames).
 
 ## Troubleshooting
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| `AFE: 'model' partition present but empty/invalid` | Only matters for [ESP-SR noise suppression](#esp-sr-noise-suppression). Write `srmodels.bin` at `0xD90000`, after the factory image. |
-| `AFE: no esp-sr models (no 'model' partition, no embedded blob)` | Normal with the standard partition table. Only [ESP-SR noise suppression](#esp-sr-noise-suppression) needs them. |
 | Wake word dead, display shows a red line | The wake word is muted (long press of PWRON toggles it). Check the `Wake Word` switch in HA, or press the power button briefly. |
 | Audio sounds slow / chipmunk after switching radio stations | Fixed by the bundled `resampler` component; make sure `external_components` was not stripped from the package. |
 | Device answers the API and then drops | Too many `esphome logs` clients against the board (24-socket pool). Keep one. |
-| `AFE_TYPE_VC` keeps reverting to `fd` | Intentional: `vc` panics ESP-SR here. |
 
 ## How the pieces fit
 
 ```
 devices/waveshare-amoled-216/
 ├── waveshare-amoled-216.yaml   device package (this is the file you include)
-├── advanced-audio.yaml         optional tuning entities + diagnostics
+├── debug.yaml                  optional tools for finding problems
 ├── apps/                       LVGL apps (radio, settings pages)
-├── sounds/                     wake word / boot / timer prompts
-├── partitions.csv              optional table with a 2 MB model partition
-├── srmodels.bin                optional ESP-SR models (NSNet2 + VADNet), 626 KB
-└── scripts/                    flash-usb.sh, pack-models.sh, pack_model.py
+└── sounds/                     wake word / boot / timer prompts
 ```
 
 The heavy lifting lives in [`components/`](../components):
 
 - `waveshare_duplex_audio` — single I2S port used in both directions (TDM
   4-slot), ES7210 TDM setup including the ADC3/ADC4 clock un-gating that makes
-  the AEC reference audible, ESP-SR AFE integration, energy barge-in.
+  the AEC reference audible, and the echo canceller.
+- `speech_gate` — the voice assistant hears silence until somebody speaks up, so quiet
+  voices or music in the background do not end a request. Test in `tests/`.
 - `live_captions` — the text logic for both captions, with its test in `tests/`.
 - `spi_bounce` — a fixed buffer for display transfers, so drawing keeps working when
   internal memory runs low during a reply.

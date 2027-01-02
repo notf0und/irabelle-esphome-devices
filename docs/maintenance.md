@@ -29,13 +29,12 @@ docs/                      user-facing guides
    | smarthome path | repo path |
    |----------------|-----------|
    | `waveshare-amoled-216.yaml` | `devices/waveshare-amoled-216/waveshare-amoled-216.yaml` |
-   | `packages/devices/waveshare/waveshare-advanced-audio.yaml` | `devices/waveshare-amoled-216/advanced-audio.yaml` |
+   | `packages/devices/waveshare/waveshare-debug.yaml` | `devices/waveshare-amoled-216/debug.yaml` |
    | `apps/` | `devices/waveshare-amoled-216/apps/` |
    | `packages/common/*.yaml` | `packages/common/` |
    | `packages/devices/waveshare/` | `packages/devices/waveshare/` |
-   | `custom_components/{axp2101,waveshare_duplex_audio,lvgl_screenshot,stream_microphone,sh_radio,resampler,live_captions,spi_bounce,micro_wake_word}` | `components/` |
+   | `custom_components/{axp2101,waveshare_duplex_audio,speech_gate,lvgl_screenshot,stream_microphone,sh_radio,resampler,live_captions,spi_bounce,micro_wake_word}` | `components/` |
    | `sounds/nabu/` | `devices/waveshare-amoled-216/sounds/` |
-   | `partitions.csv`, `srmodels.bin`, `scripts/` | `devices/waveshare-amoled-216/` |
 
 3. Sanitize (checklist below), then validate.
 4. Commit, push, tag if the device behaviour changed.
@@ -108,7 +107,7 @@ git push origin v1.1.0
 ```
 
 Update `CHANGELOG.md` first. If a change requires the one-time USB flash again
-(partition table or model blob), say so in bold in the release notes.
+(partition table), say so in bold in the release notes.
 
 ## Keeping my own device on the package
 
@@ -138,7 +137,7 @@ packages:
   device: !include ../../irabelle-esphome-devices/devices/waveshare-amoled-216/waveshare-amoled-216.yaml
 external_components:
   - source: {type: local, path: ../../irabelle-esphome-devices/components}
-    components: [axp2101, waveshare_duplex_audio, lvgl_screenshot, stream_microphone, sh_radio, resampler, live_captions, spi_bounce, micro_wake_word]
+    components: [axp2101, waveshare_duplex_audio, speech_gate, lvgl_screenshot, stream_microphone, sh_radio, resampler, live_captions, spi_bounce, micro_wake_word]
 ```
 
 Switch back to `github://…@main` (or a tag) before you call it released.
@@ -150,19 +149,7 @@ It is ESPHome's own component with a few lines added, all marked `LOCAL`, plus
 package), so when a newer ESPHome does not build with it, copy the component again from
 that version and put the `LOCAL` lines back.
 
-## Model blob / partition table
+## Partition table
 
-`devices/waveshare-amoled-216/srmodels.bin` only needs regenerating when the
-pinned `espressif/esp-sr` version changes:
-
-```bash
-docker exec esphome bash /config/irabelle-esphome-devices/devices/waveshare-amoled-216/scripts/pack-models.sh
-```
-
-(the script reads the esp-sr model tree from `/config/.esphome`; override with
-`ESPHOME_CONFIG_DIR=...`). Commit the new blob and mention in the release notes
-that users must flash it at `0xD90000` over USB.
-
-Both are optional since v1.2.0: only ESP-SR's noise suppression uses them. Boards
-installed before that still have the custom table, so keep the firmware under its
-6912K app slots.
+Boards installed with v1.1.0 or older still have a custom table (it had room for ESP-SR's
+models), so keep the firmware under its 6912K app slots.

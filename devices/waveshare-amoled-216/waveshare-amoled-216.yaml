@@ -39,9 +39,8 @@ packages:
     file: apps/lvgl/radio.yaml
   waveshare_settings: !include
     file: apps/waveshare/settings.yaml
-  # Optional audio tuning knobs + diagnostics (AEC gain/NLP, AFE type/NS/AGC,
-  # barge-in level, RMS readouts) live in a separate package - see
-  # docs/waveshare-amoled-216.md#tuning-the-audio-front-end
+  # Tools for finding problems (microphone recording, memory and CPU use) are in a
+  # separate package, debug.yaml: see docs/waveshare-amoled-216.md#finding-problems
 
 
 wifi:
@@ -69,34 +68,6 @@ globals:
    - id: battery_icon_animating
      type: bool
      initial_value: 'false'
-
-   # ES7210 analog mic gain (dB). Mirrors the audio_adc `mic_gain` default and
-   # is the primary input-level knob; tune it before touching post-AEC gain.
-   # millis() when the current spoken answer started (barge-in is disarmed for
-   # the first BARGE_IN_GUARD_MS of playback, because the AEC needs ~1 s to
-   # converge on a new burst and that transient would otherwise stop the answer
-   # by itself - measured 10 457 RMS residual at 1 kHz-tone onset).
-   - id: tts_start_ms
-     type: uint32_t
-     restore_value: no
-     initial_value: '0'
-
-   - id: aec_gain_db
-     type: float
-     restore_value: yes
-     initial_value: '14.0'
-
-   # 0 = normal, 1 = aggressive, 2 = very_aggressive. The optional
-   # "AEC NLP Level" select in waveshare-advanced-audio.yaml writes here; the
-   # boot lambda below applies it, so removing that file keeps the last value.
-   - id: aec_nlp_level
-     type: int
-     restore_value: yes
-     initial_value: '1'
-
-   - id: mic_analog_gain_db
-     type: float
-     initial_value: '18.0'   # 30 dB let the speaker clip the microphone during replies
 
    - id: va_active
      type: bool
@@ -176,6 +147,11 @@ globals:
      type: uint32_t
      initial_value: '0'
 
+   - id: media_frames            # radio/music frames played, to see whether it is still coming
+     type: uint32_t
+     restore_value: no
+     initial_value: '0'
+
    - id: reply_progress_frames   # announcement_frames when the reply last made a sound
      type: uint32_t
      restore_value: no
@@ -205,11 +181,6 @@ globals:
      restore_value: yes
      initial_value: '14000'
 
-   - id: caption_trim_ms         # manual fine tuning, normally 0
-     type: int
-     restore_value: yes
-     initial_value: '0'
-
    - id: caption_span_text
      type: std::string
      initial_value: ''
@@ -230,17 +201,10 @@ esp32:
   variant: esp32s3
   flash_size: 16MB
 
-  # ESPHome's standard partition table is used. Only ESP-SR's neural noise suppression
-  # (off by default) needs the 2 MB "model" partition of partitions.csv: see "ESP-SR
-  # noise suppression" in docs/waveshare-amoled-216.md. Boards already flashed with that
-  # table keep it, and OTA updates work on both.
 
   framework:
     type: esp-idf
     version: recommended
-    components:
-
-      - espressif/esp-sr==3.0.0
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
@@ -280,7 +244,7 @@ esp32:
       # The media ring buffer below is also reduced (2 MB -> 512 kB) so PSRAM
       # keeps a healthy reserve. Recovery if this ever boot-loops: the
       # bootloader has app rollback enabled, `safe mode`/OTA re-flash works over
-      # WiFi, and USB re-flash works via scripts/flash-usb.sh.
+      # WiFi, and a USB install always works.
       # NOTE: psram's to_code() runs after the user options and re-adds
       # CONFIG_SPIRAM_USE_CAPS_ALLOC=y; the options are written sorted, so
       # MALLOC (later alphabetically) wins the Kconfig choice. Verified in the
@@ -292,8 +256,7 @@ esp32:
       CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "2048"
       # WiFi/lwIP buffers in PSRAM too: they were a main source of internal-RAM
       # fragmentation (largest internal block fell to ~9 KB within minutes of
-      # boot), which made the AFE fail to recreate and silently fall back to
-      # plain esp_aec. Same choice as esphome-audio-stack on the sister board.
+      # boot). Same choice as esphome-audio-stack on the sister board.
       CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP: "y"
       # Per-task CPU accounting for the "CPU Stats Log" diagnostic switch.
       CONFIG_FREERTOS_USE_TRACE_FACILITY: "y"
@@ -312,25 +275,13 @@ esphome:
         - switch.turn_on: ${id}_pa_ctrl_switch
         - pcf85063.read_time  # Read RTC on boot
 
-    # The AEC NLP select restores its UI value but a template select does NOT
-    # re-run set_action on restore, so push the restored value into the
-    # component explicitly (otherwise the UI shows one level and the DSP uses
-    # another).
     - priority: 400
       then:
         - lambda: |-
             id(${id}_announcement_speaker)->add_audio_output_callback(
                 [](uint32_t frames, int64_t) { id(announcement_frames) += frames; });
-            id(${id}_microphone)->add_tap_callback(
-                [](const std::vector<uint8_t> &d) { id(${id}_tap_stream).send(d); });
-            // Post-AFE gain drives both micro_wake_word and the STT stream; it
-            // is restored from flash, so push it into the component at boot.
-            id(${id}_microphone)->set_aec_gain(id(aec_gain_db));
-            ESP_LOGI("boot", "AEC Gain applied from restored global: %.1f", id(aec_gain_db));
-
-            // 0 = normal, 1 = aggressive, 2 = very_aggressive
-            id(${id}_microphone)->set_aec_nlp(id(aec_nlp_level));
-            ESP_LOGI("boot", "AEC NLP applied from restored global: %d", id(aec_nlp_level));
+            id(${id}_media_speaker)->add_audio_output_callback(
+                [](uint32_t frames, int64_t) { id(media_frames) += frames; });
 
     - priority: 375
       then:
@@ -422,7 +373,7 @@ waveshare_duplex_audio:
   pa_pin: 46
   # 48 kHz on the shared BCLK/LRCK bus: the ES8311 plays at 48 kHz and the
   # ES7210 samples at 48 kHz. The mic task decimates 3:1 back to 16 kHz for the
-  # AFE / micro_wake_word, so the voice stack still sees exactly what it did
+  # micro_wake_word, so the voice stack still sees exactly what it did
   # before. Set back to 16000 to return to the original narrowband bus.
   sample_rate: 48000
 
@@ -455,31 +406,27 @@ stream_microphone:
     ip_address: ${stream_ip}
     port: ${stream_port}
     gain_factor: 1
-  # Raw mic/reference debug tap (see the "Mic Debug Tap" select).
-  - id: ${id}_tap_stream
-    entity_prefix: Mic Tap
-    ip_address: ${stream_ip}
-    port: 5007
-    gain_factor: 1
 
 microphone:
   - platform: waveshare_duplex_audio
     id: ${id}_microphone
     waveshare_duplex_audio_id: ${id}_duplex_audio
-    # Voice-stack rate. Stays 16 kHz: this is what the AFE, micro_wake_word and
+    # Voice-stack rate. Stays 16 kHz: this is what micro_wake_word and
     # the STT stream consume, and the mic task decimates the 48 kHz bus down to it.
     sample_rate: 16000
-    # Post-AFE software gain (start value; the HA number + restored global win).
-    # The AFE runs WITHOUT AGC by default (like the vendor firmware), so this is
-    # the knob that sets the level for the wake word and for STT.
-    # 8.0 suited the old esp_aec path; on the AFE output it clips loud syllables.
+    # Software gain after the echo canceller: the level for the wake word and for STT.
     aec_gain: 14
-    aec_nlp: aggressive
     on_data:
       - lambda: |-
           if (id(stream_audio).state) {
             id(${id}_stream).send(x);
           }
+  # What the voice assistant hears: silence until somebody speaks up, so that quiet
+  # voices or music in the background do not end the request (components/speech_gate).
+  - platform: speech_gate
+    id: ${id}_request_microphone
+    microphone: ${id}_microphone
+    level: 600
 
 # Physical I2S Speaker Output (writes to always-on TX handle)
 speaker:
@@ -556,8 +503,10 @@ media_player:
       - script.execute: radio_status_update
     on_play:
       - logger.log: "MEDIA_PLAYER: on_play"
+      - script.stop: release_paused_media
     on_pause:
       - logger.log: "MEDIA_PLAYER: on_pause"
+      - script.execute: release_paused_media
     on_idle:
       - logger.log: "MEDIA_PLAYER: on_idle"
     on_announcement:
@@ -606,33 +555,6 @@ switch:
     id: ${id}_pa_ctrl_switch
     restore_mode: ALWAYS_ON
     internal: true
-
-  # Double-talk test: keeps the stop model running (as during an answer) but
-  # only logs detections. Pair with "Test Inject Level" and a test announcement.
-  # Diagnostics: log per-task CPU usage every 10 s (FreeRTOS run-time stats).
-  - platform: template
-    name: CPU Stats Log
-    id: ${id}_cpu_stats_log
-    entity_category: diagnostic
-    restore_mode: ALWAYS_OFF
-    optimistic: true
-    icon: mdi:cpu-64-bit
-    turn_on_action:
-      - lambda: 'id(${id}_microphone)->set_cpu_stats(true);'
-    turn_off_action:
-      - lambda: 'id(${id}_microphone)->set_cpu_stats(false);'
-
-  - platform: template
-    name: Stop Word Test
-    id: ${id}_stop_word_test
-    entity_category: diagnostic
-    restore_mode: ALWAYS_OFF
-    optimistic: true
-    icon: mdi:test-tube
-    turn_on_action:
-      - micro_wake_word.enable_model: stop
-    turn_off_action:
-      - micro_wake_word.disable_model: stop
 
   - platform: template
     name: Stream Audio
@@ -884,34 +806,6 @@ motion:
     update_interval: 100ms
 
 sensor:
-  # Barge-in: the AFE output is the echo-cancelled signal, so while the speaker
-  # plays the residual sits near zero and any real speech makes it jump. Counting
-  # those rising edges (done in the mic component, free - no VAD model) and
-  # polling them lets a plain template automation stop the announcement without
-  # new entity plumbing. Tune with the "Barge-in Level" number (in
-  # waveshare-advanced-audio.yaml); the component default is 5000,
-  # which leaves only the word "Stop" to interrupt a reply.
-  - platform: template
-    name: "Barge-in Events"
-    id: ${id}_barge_in_events
-    entity_category: diagnostic
-    internal: true
-    icon: mdi:account-voice
-    update_interval: 250ms
-    accuracy_decimals: 0
-    lambda: 'return (float) id(${id}_microphone)->get_speech_events();'
-    on_value:
-      then:
-        - if:
-            condition:
-              - media_player.is_announcing:
-                  id: ${id}_media_player
-              # Ignore the AEC convergence transient at the start of playback.
-              - lambda: 'return id(tts_start_ms) != 0 && (millis() - id(tts_start_ms)) > 2500;'
-            then:
-              - logger.log: "BARGE-IN: speech during announcement -> stopping TTS"
-              - media_player.stop:
-                  id: ${id}_media_player
 
   # How many consumers are subscribed to the processed mic stream. 0 means
   # nothing is reading the microphone at all (mww stopped / no API client).
@@ -949,48 +843,6 @@ sensor:
     id: ${id}_acceleration_z
     internal: true
 
-  # Radio redesign diagnostics: heap headroom while flipping between stations.
-  # (Min Free is the low-water mark since boot — the useful one for spotting a
-  # leak or an OOM that would look like a lock-up.)
-  - platform: debug
-    free:
-      name: "Heap Free"
-    block:
-      name: "Heap Max Block"
-    min_free:
-      name: "Heap Min Free"
-    psram:
-      name: "PSRAM Free"
-    loop_time:
-      name: "Main Loop Time"
-
-  # PSRAM largest contiguous block. The media pipeline's big buffers come from
-  # PSRAM, so this is the number that has to stay above the next allocation.
-  - platform: template
-    name: "PSRAM Max Block"
-    id: ${id}_psram_max_block
-    unit_of_measurement: "B"
-    entity_category: diagnostic
-    icon: mdi:memory
-    update_interval: 5s
-    lambda: 'return (float) heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);'
-
-  - platform: qmi8658
-    qmi8658_id: ${id}_imu
-    type: temperature
-    id: ${id}_qmi8658_temperature
-    name: "QMI8658 Temperature"
-    # The qmi8658 sensor publishes whenever the motion component polls (100 ms
-    # for the rotation detector), so it cannot be slowed on its own - hide it
-    # instead of filling the logbook with temperature updates.
-    internal: true
-
-  - platform: template
-    name: "Device Rotation"
-    unit_of_measurement: "°"
-    state_class: measurement
-    lambda: |-
-      return id(device_rotation);
 
   - platform: homeassistant
     id: home_temperature
@@ -1008,8 +860,6 @@ text_sensor:
     entity_category: diagnostic
     update_interval: never
 
-  # Which microphone front-end is actually running. Reads back the component
-  # state, so it shows "aec" if the AFE failed to initialise and fell back.
   - platform: homeassistant
     id: ha_sun
     entity_id: sun.sun
@@ -1036,50 +886,7 @@ text_sensor:
             format: "MOON_PHASE state is: %s"
             args: ['x.c_str()']
 
-  # Which LVGL page is on screen. Deliberately only knows the BASE pages, so it
-  # keeps working when an app package is removed. Used to verify the wake-word
-  # navigation (request 4): start the voice assistant from an app page and this
-  # must go from "other" to "main".
-  - platform: template
-    name: "Active Page"
-    id: ${id}_active_page
-    icon: mdi:page-layout-header
-    entity_category: diagnostic
-    update_interval: 1s
-    lambda: |-
-      if (id(main_page)->is_showing()) return {std::string("main")};
-      if (id(apps_page)->is_showing()) return {std::string("apps")};
-      if (id(loading_page)->is_showing()) return {std::string("loading")};
-      return {std::string("other")};
-
 binary_sensor:
-
-  - platform: template
-    name: "Wake Word Enabled"
-    id: ${id}_wake_word_enabled_bs
-    entity_category: diagnostic
-    icon: mdi:microphone-off
-    lambda: 'return id(wake_word_enabled);'
-    publish_initial_state: true
-
-  - platform: template
-    name: "Wake Word Listening"
-    id: ${id}_wake_word_listening
-    entity_category: diagnostic
-    icon: mdi:ear-hearing
-    lambda: 'return id(mww).is_running();'
-    publish_initial_state: true
-
-  # True while a voice-assistant session is running (wake word through TTS).
-  # `wake_word_listening` stays true during a session (the stop model runs), so
-  # this is the reliable "the session is over" signal for tests/automations.
-  - platform: template
-    name: "Voice Active"
-    id: ${id}_voice_active
-    entity_category: diagnostic
-    icon: mdi:account-voice
-    lambda: 'return id(${id}_voice_assistant).is_running();'
-    publish_initial_state: true
 
   - platform: axp2101
     axp2101_id: axp2101_pmu
@@ -1104,6 +911,7 @@ binary_sensor:
       mode: INPUT_PULLUP
       inverted: true
     name: "Button -"
+    internal: true
     id: btn_boot
     on_press:
       - logger.log: "*** BOOT/- PRESSED ***"
@@ -1115,6 +923,7 @@ binary_sensor:
       mode: INPUT_PULLUP
       inverted: false
     name: "Button Power"
+    internal: true
     id: btn_pwr
     filters:
       - delayed_on: 50ms
@@ -1156,6 +965,7 @@ binary_sensor:
       mode: INPUT_PULLUP
       inverted: true
     name: "Button +"
+    internal: true
     id: btn_key
     on_press:
       - logger.log: "*** +/KEY PRESSED ***"
@@ -1178,7 +988,11 @@ api:
         transcript: string
         is_final: bool
       then:
-        - lambda: 'id(live_request).on_live(request_id, speaker_name, transcript, is_final);'
+        # With music on, only text from a voice that was recognised, or the final
+        # text: the music itself can be taken for speech.
+        - lambda: |-
+            if (id(media_heard) && speaker_name.empty() && !is_final) return;
+            id(live_request).on_live(request_id, speaker_name, transcript, is_final);
     - action: reply_caption
       variables:
         session: string
@@ -1193,11 +1007,11 @@ api:
 # Voice Assistant
 voice_assistant:
   id: ${id}_voice_assistant
-  microphone: ${id}_microphone
+  microphone: ${id}_request_microphone
   media_player: ${id}_media_player
   micro_wake_word: mww
   use_wake_word: false
-  # The device already cleans the audio (AFE: AEC + NSNet2), so HA must not run
+  # The device already cleans the audio (echo canceller), so HA must not run
   # its speex noise suppression / AGC on top: stacked NS + max AGC pumps the level
   # and eats consonants, which hurts STT. Backup: backups/audio-quality-2026-10-23/
   noise_suppression_level: 0
@@ -1266,9 +1080,10 @@ voice_assistant:
         id(request_being_said) = true;
         id(stop)->set_probability_cutoff(102);   // 0.40; normal_stop_word restores it
     - micro_wake_word.enable_model: stop
+    - lambda: 'id(${id}_speaker)->duck_queued();'   # the mixer cannot reach what is already queued
     - mixer_speaker.apply_ducking:
         id: ${id}_media_speaker
-        decibel_reduction: 30
+        decibel_reduction: 20   # 30 was inaudible at normal volume
     - lvgl.widget.update:
         id: status_line
         opa: 100%
@@ -1306,14 +1121,9 @@ voice_assistant:
         timeout: 8s
     - logger.log: 'VOICE_ASSISTANT: on_end - Passed wait for media_player.is_announcing and speaker.is_playing'
 
-    # Restore the mixer immediately (duration 0): the radio is the long-lived
-    # source and must not stay ducked if the announcement-drain wait had to time
-    # out. The radio app's voice-busy sensor re-requests the station through HA
-    # once the announcement is really gone (see radio_voice_busy).
-    - mixer_speaker.apply_ducking:
-        id: ${id}_media_speaker
-        decibel_reduction: 0
-        duration: 0s
+    # The radio stays low until the reply has really ended, also a long one. The radio
+    # app asks for the station again if it stopped meanwhile (see radio_voice_busy).
+    - script.execute: unduck_when_quiet
     - if:
         condition:
           lambda: 'return id(wake_word_enabled);'
@@ -1376,7 +1186,6 @@ voice_assistant:
 
   on_tts_start:
     - logger.log: 'VOICE_ASSISTANT: on_tts_start'
-    - lambda: 'id(tts_start_ms) = millis();'
     - lambda: |-
         // Only used when the TTS server sent no timings (cached audio, other
         // engines); with streaming the audio may already be playing by now.
@@ -1497,62 +1306,64 @@ micro_wake_word:
         level: INFO
         format: "MWW detected: %s"
         args: ['wake_word.c_str()']
-    # Double-talk test mode: count detections only, never act on them.
+    # Only react when listening is enabled (power-button mute guard).
+    # The echo canceller needs about a second of sound to adjust. When a reply starts in
+    # silence, its own voice leaks through until then and can pass for "Stop".
     - if:
         condition:
-          switch.is_on: ${id}_stop_word_test
+          lambda: |-
+            if (!id(wake_word_enabled)) return false;
+            if (wake_word != "Stop" || id(request_being_said) || id(timer_ringing) || id(media_heard)) return true;
+            const uint32_t played_ms = (uint64_t) (id(announcement_frames) - id(caption_epoch_frames)) * 1000 /
+                                       id(${id}_speaker)->get_output_sample_rate();
+            if (played_ms == 0 || played_ms >= 2000) return true;
+            ESP_LOGI("main", "Stop ignored, %u ms into the reply", (unsigned) played_ms);
+            return false;
         then:
-          - logger.log:
-              level: INFO
-              format: "Stop word test: detection logged, no action"
-        else:
-          # Only react when listening is enabled (power-button mute guard)
+          # If voice assistant is active (STT/thinking), stop it
           - if:
               condition:
-                lambda: 'return id(wake_word_enabled);'
+                voice_assistant.is_running:
               then:
-                # If voice assistant is active (STT/thinking), stop it
                 - if:
                     condition:
-                      voice_assistant.is_running:
+                      lambda: 'return wake_word == "Stop" && id(request_being_said);'
                     then:
-                      - if:
-                          condition:
-                            lambda: 'return wake_word == "Stop" && id(request_being_said);'
-                          then:
-                            - script.execute: stop_if_said_alone
-                          else:
-                            - voice_assistant.stop:
+                      - script.execute: stop_if_said_alone
                     else:
-                      # If timer is ringing, stop it
+                      - script.execute: tell_reply_stopped
+                      - voice_assistant.stop:
+              else:
+                # If timer is ringing, stop it
+                - if:
+                    condition:
+                       lambda: 'return id(timer_ringing);'
+                    then:
+                      - script.execute: stop_timer_ringing
+                    else:
+                      # If TTS is announcing, stop it (catches "Stop" wake word during TTS)
                       - if:
                           condition:
-                             lambda: 'return id(timer_ringing);'
+                            media_player.is_announcing:
+                              id: ${id}_media_player
                           then:
-                            - script.execute: stop_timer_ringing
+                            - script.execute: tell_reply_stopped
+                            # Without "announcement" this stops the music, not the reply.
+                            - media_player.stop:
+                                announcement: true
+                                id: ${id}_media_player
                           else:
-                            # If TTS is announcing, stop it (catches "Stop" wake word during TTS)
+                            # Normal wake word → start voice assistant.
+                            # Not for "Stop": said to end a follow-up question, it
+                            # is often recognised just after listening has ended,
+                            # and used to start listening all over again.
                             - if:
                                 condition:
-                                  media_player.is_announcing:
-                                    id: ${id}_media_player
+                                  lambda: 'return wake_word != "Stop";'
                                 then:
-                                  # Without "announcement" this stops the music, not the reply.
-                                  - media_player.stop:
-                                      announcement: true
-                                      id: ${id}_media_player
-                                else:
-                                  # Normal wake word → start voice assistant.
-                                  # Not for "Stop": said to end a follow-up question, it
-                                  # is often recognised just after listening has ended,
-                                  # and used to start listening all over again.
-                                  - if:
-                                      condition:
-                                        lambda: 'return wake_word != "Stop";'
-                                      then:
-                                        - voice_assistant.start:
-                                            wake_word: !lambda return wake_word;
-                                        - script.execute: wake_display
+                                  - voice_assistant.start:
+                                      wake_word: !lambda return wake_word;
+                                  - script.execute: wake_display
 
 script:
   # ── Internet radio UI ─────────────────────────────────────────────────────
@@ -1566,22 +1377,6 @@ script:
   #   * never rebuild the whole page, only labels that actually changed
   #   * only repaint rows that are visible on the current page
   #   * the active-tab restyle runs only when the tab really changed
-  - id: aec_test_tone
-    then:
-      - logger.log: "AEC test tone: 4 s of 1 kHz"
-      - repeat:
-          count: 40
-          then:
-            - lambda: |-
-                static int16_t chunk[1600 * 2];  // 100 ms, stereo @16 kHz
-                for (int i = 0; i < 1600; i++) {
-                  int16_t v = ((i / 8) % 2) ? 12000 : -12000;
-                  chunk[2 * i] = v;
-                  chunk[2 * i + 1] = v;
-                }
-                id(${id}_speaker).play((const uint8_t *) chunk, sizeof(chunk), pdMS_TO_TICKS(200));
-            - delay: 90ms
-
   # "Stop" must keep working until the reply has been played to its end. on_end gives up
   # waiting for that after 8 s, and used to switch "Stop" off in the middle of a long reply.
   - id: stop_word_off_when_quiet
@@ -1598,16 +1393,47 @@ script:
               - not:
                   speaker.is_playing:
                     id: ${id}_announcement_resampler_speaker
-              - not:
-                  switch.is_on: ${id}_stop_word_test
               - lambda: 'return !id(timer_ringing);'
       - micro_wake_word.disable_model: stop
 
+  # Bounded, so the radio can never stay low for good.
+  - id: unduck_when_quiet
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  media_player.is_announcing:
+                    id: ${id}_media_player
+              - not:
+                  speaker.is_playing:
+                    id: ${id}_announcement_resampler_speaker
+          timeout: 10min
+      - mixer_speaker.apply_ducking:
+          id: ${id}_media_speaker
+          decibel_reduction: 0
+          duration: 0.5s
+
+  # Nobody listens any more: without this Home Assistant goes on collecting the reply,
+  # and the voice generator making it, for minutes (automation "Live captions").
+  - id: tell_reply_stopped
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(reply_caption).session().empty();'
+          then:
+            - homeassistant.event:
+                event: esphome.waveshare_reply_stopped
+                data:
+                  session: !lambda 'return id(reply_caption).session();'
   - id: normal_stop_word
     then:
       - lambda: |-
           id(request_being_said) = false;
-          id(stop)->set_probability_cutoff((uint8_t) (id(${id}_stop_word_cutoff).state * 255.0f + 0.5f));
+          id(stop)->set_probability_cutoff(38);   // 0.15, as in micro_wake_word
 
   # "Stop" during a request: cancel only if nothing else is said in the next second.
   - id: stop_if_said_alone
@@ -1629,6 +1455,19 @@ script:
                 else:
                   - logger.log: 'Sounded like "Stop" inside a request: ignored'
 
+  # A paused stream stays connected, and the server keeps sending. Nobody reads it,
+  # so after ~15 s it holds every Wi-Fi receive buffer and the device is deaf to the
+  # network. So a pause longer than 3 s closes the stream; play asks HA for the
+  # station again (ShRadio::toggle_play).
+  - id: release_paused_media
+    mode: restart
+    then:
+      - delay: 3s
+      - logger.log:
+          level: INFO
+          format: "Paused: closing the stream"
+      - media_player.stop:
+          id: ${id}_media_player
   - id: start_wake_word
     then:
       - script.execute: normal_stop_word
@@ -1945,7 +1784,7 @@ script:
               const uint32_t frames = id(announcement_frames) - id(caption_epoch_frames);
               const uint32_t sample_rate = id(${id}_speaker)->get_output_sample_rate();
               if (sample_rate == 0) return false;
-              const int64_t played_ms = (int64_t) frames * 1000 / sample_rate - id(caption_trim_ms);
+              const int64_t played_ms = (int64_t) frames * 1000 / sample_rate;
               return id(reply_caption).update(played_ms, id(caption_rate_mcps),
                                               live_captions::on_black(id(accent_color)),
                                               id(caption_span_text));
@@ -1992,7 +1831,8 @@ script:
 external_components:
   # Every component this device needs ships in this repository:
   #   components/axp2101               PMU: charger defaults, charging switch, 10% floor
-  #   components/waveshare_duplex_audio ES7210/ES8311 duplex I2S + echo canceller / ESP-SR AFE
+  #   components/waveshare_duplex_audio ES7210/ES8311 duplex I2S + echo canceller
+  #   components/speech_gate            keeps quiet background voices out of a request
   #   components/lvgl_screenshot        framebuffer screenshot over HTTP (:8080)
   #   components/stream_microphone      raw mic streaming to a TCP host
   #   components/sh_radio               internet-radio directory + favourites
@@ -2010,6 +1850,7 @@ external_components:
     components:
       - axp2101
       - waveshare_duplex_audio
+      - speech_gate
       - lvgl_screenshot
       - stream_microphone
       - sh_radio
@@ -2049,9 +1890,6 @@ lvgl_screenshot:
 # decode buffer are gone with it (see the PSRAM numbers in the report).
 
 # Heap/main-loop telemetry for the radio lock-up investigation.
-debug:
-  update_interval: 15s
-
 
 interval:
   - interval: 1s
@@ -2154,6 +1992,9 @@ interval:
                 id(caption_epoch_valid) = true;
                 id(caption_active) = true;
                 id(caption_hide_at) = 0;
+            # The voice has started: the "thinking" bar is done. on_tts_end comes only
+            # when the whole answer is written, many seconds into a long story.
+            - script.execute: stop_animate_status_line
             - if:
                 condition:
                   lambda: 'return id(show_response_text);'
@@ -2322,168 +2163,4 @@ button:
           id: ${id}_imu
           save: true
 
-  # ── TEMPORARY: Phase-1 internet-radio test controls ────────────────────────
-  # Delete once the on-screen radio app exists. Each button starts a real MP3
-  # stream that the device fetches and decodes by itself, on the one and only
-  # media player (volume/stop are the normal media_player controls in HA).
-  # Forces a full-screen LVGL repaint. Needed for the SCREENSHOT endpoint only:
-  # ESPHome registers the LVGL draw buffer in PARTIAL render mode, where a
-  # partial refresh renders the invalidated area into the buffer's ORIGIN and
-  # only the flush callback puts it at the right place on the panel. The
-  # screenshot component reads the raw buffer as a full frame, so it is only
-  # accurate right after a full-screen refresh. The panel itself is always
-  # correct, because flush_cb_() calls display->draw_pixels_at(area->x1, ...).
-  - platform: template
-    name: "Radio Test Redraw"
-    id: ${id}_radio_redraw_btn
-    icon: mdi:refresh
-    entity_category: diagnostic
-    on_press:
-      - lvgl.widget.redraw:
 
-  # Shows the Apps page from the API (the touch gesture is hard to automate).
-  # The tiles themselves come from the app packages.
-  - platform: template
-    name: "Test Show Apps"
-    id: ${id}_test_show_apps_btn
-    icon: mdi:apps
-    entity_category: diagnostic
-    on_press:
-      - script.execute: wake_display
-      - lvgl.page.show:
-          lvgl_id: ${id}_lvgl
-          id: apps_page
-      - lvgl.widget.show:
-          id: topbar
-
-number:
-  # Stop-word sensitivity. Lower = catches "stop" more often over the residual
-  # TTS echo (the echo leaves the near-end voice 7-9 dB under the residue at
-  # volume 0.7), at the risk of false stops. Restored across reboots.
-  - platform: template
-    name: "Stop Word Cutoff"
-    id: ${id}_stop_word_cutoff
-    entity_category: config
-    icon: mdi:tune-vertical
-    optimistic: true
-    restore_value: true
-    initial_value: 0.15
-    min_value: 0.05
-    max_value: 0.95
-    step: 0.01
-    mode: box
-    on_value:
-      - lambda: |-
-          id(stop)->set_probability_cutoff((uint8_t) (x * 255.0f + 0.5f));
-          ESP_LOGI("mww", "Stop word cutoff -> %.2f", x);
-
-  # Double-talk test: near-end "Stop." injection level into MIC1 (active-speech
-  # RMS in raw ADC units; 0 = off). Diagnostics only, never restored.
-  - platform: template
-    name: "Test Inject Level"
-    id: ${id}_test_inject_level
-    entity_category: diagnostic
-    icon: mdi:account-voice
-    optimistic: true
-    restore_value: false
-    initial_value: 0
-    min_value: 0
-    max_value: 4000
-    step: 10
-    mode: box
-    set_action:
-      - lambda: 'id(${id}_microphone)->set_inject_level(x);'
-
-  # Analog input level (ES7210 PGA, before the ADC). Raise this FIRST when the
-  # mic seems quiet; then bring AEC Gain back down to ~1-4. Doing it the other
-  # way round (huge post-gain) amplifies noise/echo and wrecks the wake word.
-  - platform: template
-    name: "Mic Analog Gain"
-    id: ${id}_mic_analog_gain
-    entity_category: config
-    icon: mdi:amplifier
-    unit_of_measurement: dB
-    min_value: 0.0
-    max_value: 37.5
-    step: 1.5
-    update_interval: 30s
-    set_action:
-      then:
-        - globals.set:
-            id: mic_analog_gain_db
-            value: !lambda 'return x;'
-        - lambda: |-
-            bool ok = id(${id}_audio_adc)->set_mic_gain(x);
-            ESP_LOGI("micgain", "set_mic_gain(%.1f dB) -> %s", x, ok ? "ok" : "FAILED");
-    lambda: 'return id(mic_analog_gain_db);'
-
-  # Fine tuning for the captions. They follow the audio actually played, so 0
-  # should be right. Raise it if the text runs AHEAD of the voice, lower it if it
-  # lags BEHIND. Takes effect immediately.
-  - platform: template
-    name: "Caption Lead"
-    id: ${id}_caption_lead
-    entity_category: config
-    icon: mdi:sync
-    unit_of_measurement: ms
-    min_value: -500
-    max_value: 1500
-    step: 10
-    update_interval: 5s
-    set_action:
-      then:
-        - lambda: |-
-            id(caption_trim_ms) = (int) x;
-            ESP_LOGI("caption", "lead set to %d ms", (int) x);
-    lambda: 'return id(caption_trim_ms);'
-
-  # RMS threshold (after "AEC Gain", both knobs live in
-  # waveshare-advanced-audio.yaml) that counts as someone speaking over the
-  # answer. Silence/residual sits below ~30, normal speech lands in the hundreds,
-  # so raise it if background noise stops the answer by itself.
-select:
-
-  # Diagnostics: two raw mic/reference slots (int16 stereo @ 16 kHz) as UDP to
-  # the "Mic Tap" address (port 5007), for offline AEC tuning. Skips packets while internal RAM
-  # is low.
-  - platform: template
-    name: "Mic Debug Tap"
-    id: ${id}_mic_debug_tap
-    entity_category: diagnostic
-    icon: mdi:waveform
-    optimistic: true
-    restore_value: false
-    options: ["off", "mic1+ref", "mic2+ref", "mic1+mic2"]
-    initial_option: "off"
-    set_action:
-      - lambda: |-
-          int mode = 0;
-          if (x == "mic1+ref") mode = 1;
-          else if (x == "mic2+ref") mode = 2;
-          else if (x == "mic1+mic2") mode = 3;
-          id(${id}_microphone)->set_debug_tap(mode);
-
-  - platform: template
-    name: "Audio Frontend"
-    id: ${id}_audio_frontend
-    entity_category: config
-    icon: mdi:waveform
-    optimistic: true
-    options:
-      - "aec"
-      - "afe"
-      - "echo canceller"
-    initial_option: "echo canceller"
-    set_action:
-      then:
-        - lambda: |-
-            if (x == "afe") id(${id}_microphone)->set_audio_frontend(1);
-            else if (x == "echo canceller") id(${id}_microphone)->set_audio_frontend(2);
-            else id(${id}_microphone)->set_audio_frontend(0);
-
-  # AEC reference source:
-  #   hardware = ES7210 MIC3, fed from the speaker amp through the on-board
-  #              "AEC" divider (default; what the vendor firmware uses). Full
-  #              bandwidth and inherently delay-aligned — no offset/gain tuning.
-  #   software = copy of the playback stream pushed by the speaker task; needs
-  #              the AEC Ref Offset/Gain numbers and the pre-buffer lead.

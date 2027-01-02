@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+**Before updating the Waveshare:** if your config includes `advanced-audio.yaml`, remove
+that line: the file is gone. No USB flash is needed. **If you use live captions, also
+update the [Home Assistant automation](components/live_captions/homeassistant-automation.yaml)
+and `pocket-tts2`.**
+
+- **"Stop" no longer triggers by itself** at the beginning of an answer: it is ignored in
+  the first 2 seconds, while the echo canceller is still adjusting.
+- **"Stop" also ends the generating of the answer**, so the next one is not slowed down.
+- **Pausing the radio no longer cuts the device off from the network.** A pause longer
+  than 3 seconds closes the stream; play starts the station again.
+- **Background voices and music do not end a request** or appear as its text: the new
+  `speech_gate` passes sound on only when somebody speaks up.
+- **The radio gets quieter instead of silent** while you talk, and stays so until the
+  answer has ended.
+- **ESP-SR is gone**, with its models, partition table and USB scripts. The own echo
+  canceller is the only front-end. Boards with the old partition table keep working.
+- **The sound settings are fixed now**, so old stored values no longer matter. `Stop Word
+  Cutoff`, `AEC Gain`, `Mic Analog Gain`, `Audio Frontend`, `Barge-in Level`, `Caption
+  Lead` and the test entities are gone. What helps to find problems is in the optional
+  [`debug.yaml`](docs/waveshare-amoled-216.md#finding-problems).
+
 ## v1.2.0 — 2027-01-02
 
 **Before updating the Waveshare:** it now needs ESPHome 2026.12.3 or newer. No USB
@@ -19,7 +42,7 @@ microphone settings are too quiet with the old gain.
 - esp-sr 3.0.0. `Audio Frontend` has a third option, `echo canceller`, the new default.
 - **No special partition table or model flash for new boards**: a normal USB install is
   enough. Boards that have the old table keep it and need nothing. Only ESP-SR's noise
-  suppression still needs it, now an [optional extra](docs/waveshare-amoled-216.md#esp-sr-noise-suppression).
+  suppression still needs it, now an [optional extra](https://github.com/notf0und/irabelle-esphome-devices/blob/v1.2.0/docs/waveshare-amoled-216.md#esp-sr-noise-suppression).
 - The wake word runs on the other CPU core, which leaves more room during answers.
 - `Stream` and `Mic Tap` ports no longer overwrite each other's stored value.
 - If you use speaker recognition, enrol the voices again: they sound different now.

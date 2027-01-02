@@ -44,6 +44,18 @@ int main() {
   c.update(60000, 14000, 0, o); EQ(o.find("word39") != std::string::npos && o.size() < 160, true);
   c.on_caption("n", 1, 1, "", "junk"); c.update(50, 14000, 0, o);
   c.close(); EQ(c.update(0, 14000, 0, o), false); c.begin(); EQ(c.update(0, 14000, 0, o), false);
+  // "Stop", then a new reply while the server still sends captions of the old one.
+  c.on_caption("old", 0, 0, "Old story.", "0,300"); c.close();
+  c.on_caption("old", 7, 30000, "Old part.", "0"); c.begin();
+  c.on_caption("old", 8, 33000, "Old part two.", "0"); EQ(c.timed(), false);
+  c.on_caption("old", 0, 0, "Old story.", "0,300"); EQ(c.timed(), false);
+  c.on_caption("older", 40, 99000, "Never seen before.", "0"); EQ(c.timed(), false);
+  c.on_caption("new", 0, 0, "New story.", "0,300"); EQ(c.timed(), true);
+  c.on_caption("old", 9, 1000, "Old part three.", "0");
+  c.on_caption("new", 1, 2000, "Second part.", "0,300");
+  c.update(2100, 14000, 0, o); EQ(o.find("Second") != std::string::npos, true);
+  c.update(1500, 14000, 0, o); EQ(o.find("New") != std::string::npos || o.find("story") != std::string::npos, true);
+  c.close();
   EQ(on_black(0x000000), (uint32_t) 0x595959); EQ(on_black(0xFFFFFF), (uint32_t) 0xFFFFFF);
 
   // Rows: wrap the result the way LVGL does and count.

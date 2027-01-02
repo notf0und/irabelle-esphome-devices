@@ -20,6 +20,9 @@
   - trigger: event
     event_type: esphome.waveshare_reply_text
     id: saved_reply
+  - trigger: event
+    event_type: esphome.waveshare_reply_stopped
+    id: stopped
   conditions:
   - condition: template
     value_template: '{{ trigger.payload_json is defined or trigger.event is defined }}'
@@ -56,3 +59,12 @@
         data:
           topic: tts/captions/request
           payload: '{{ {"text": trigger.event.data.text} | to_json }}'
+    # "Stop" was said: the voice generator need not finish this reply.
+    - conditions:
+      - condition: trigger
+        id: stopped
+      sequence:
+      - action: mqtt.publish
+        data:
+          topic: tts/captions/stop
+          payload: '{{ {"session": trigger.event.data.session} | to_json }}'

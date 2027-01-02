@@ -14,56 +14,6 @@ static const char *const TAG = "waveshare_duplex_audio";
 static const uint32_t DMA_DESC_NUM  = 6;
 static const uint32_t DMA_FRAME_NUM = 240;
 
-// ── AEC pre-buffer ring helpers ─────────────────────────────────────────────
-//
-// Called by speaker task at every TTS onset.
-// Fills AEC_ADVANCE zeros into the ring starting at the current read pointer,
-// then advances wr by AEC_ADVANCE.  Does NOT touch rd to avoid a race with
-// the mic task which may be concurrently reading.
-void WaveshareDuplexAudio::init_aec_ref() {
-  uint32_t rd = aec_ref_rd_.load(std::memory_order_acquire);
-  for (uint32_t i = 0; i < AEC_ADVANCE; ++i)
-    aec_ref_ring_[(rd + i) & (AEC_REF_SIZE - 1)] = 0;
-  aec_ref_wr_.store(rd + AEC_ADVANCE, std::memory_order_release);
-}
-
-// Called by speaker task after volume scaling, BEFORE i2s_channel_write.
-// Pushes left-channel samples into the ring; drops newest on overflow.
-void WaveshareDuplexAudio::push_aec_ref(const int16_t *stereo, size_t frames) {
-  // The ring holds VOICE_SAMPLE_RATE (16 kHz) samples while the speaker writes at
-  // the bus rate, so decimate by averaging each group of `ratio` frames. With a
-  // 16 kHz bus ratio is 1 and this is exactly the old per-sample copy.
-  const uint32_t ratio = this->get_decimation_ratio();
-  uint32_t wr = aec_ref_wr_.load(std::memory_order_relaxed);
-  uint32_t rd = aec_ref_rd_.load(std::memory_order_acquire);
-  for (size_t i = 0; i + ratio <= frames; i += ratio) {
-    if ((wr - rd) >= AEC_REF_SIZE) break;  // ring full — drop newest
-    int32_t acc = 0;
-    for (uint32_t k = 0; k < ratio; ++k)
-      acc += stereo[(i + k) * 2];  // left ch → mono
-    aec_ref_ring_[wr & (AEC_REF_SIZE - 1)] = (int16_t) (acc / (int32_t) ratio);
-    wr++;
-  }
-  aec_ref_wr_.store(wr, std::memory_order_release);
-}
-
-// Called by mic task once per chunk.  Returns zeros when ring is empty.
-// offset: read from ring[rd+offset] instead of ring[rd]; rd still advances by n.
-void WaveshareDuplexAudio::pop_ref_samples(int16_t *out, size_t n, uint32_t offset) {
-  uint32_t rd = aec_ref_rd_.load(std::memory_order_relaxed);
-  uint32_t wr = aec_ref_wr_.load(std::memory_order_acquire);
-  uint32_t fill = wr - rd;  // Distance from rd to wr (handles uint32_t wraparound correctly)
-  for (size_t i = 0; i < n; ++i) {
-    uint32_t pos = offset + i;
-    if (pos < fill) {
-      out[i] = aec_ref_ring_[(rd + pos) & (AEC_REF_SIZE - 1)];
-    } else {
-      out[i] = 0;  // ring empty or pos exceeds fill → silence (NLMS step ≈ 0, weights frozen)
-    }
-  }
-  aec_ref_rd_.store(rd + n, std::memory_order_release);
-}
-
 // ── Component lifecycle ─────────────────────────────────────────────────────
 
 // The ES8311 (speaker) and ES7210 (mic + hardware echo reference) share one
