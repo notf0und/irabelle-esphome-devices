@@ -174,8 +174,11 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
   enum Frontend {
     FRONTEND_AEC = 0,
     FRONTEND_AFE = 1,
+    FRONTEND_EC = 2,   // echo_canceller.h, tuned for "Stop" over a reply
   };
-  static const char *frontend_name(int mode) { return mode == FRONTEND_AFE ? "afe" : "aec"; }
+  static const char *frontend_name(int mode) {
+    return mode == FRONTEND_AFE ? "afe" : mode == FRONTEND_EC ? "echo canceller" : "aec";
+  }
   void set_audio_frontend(int mode);
   int get_audio_frontend() const { return this->audio_frontend_.load(); }
 
@@ -209,6 +212,7 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
 
     // ESP-SR AFE processing (runs until frontend/config changes)
     void process_with_afe_();
+    void process_with_ec_();
     // I2S capture task + PSRAM ring (decouples DMA draining from processing).
     static void capture_task(void *param);
     size_t read_capture_(void *dst, size_t bytes, TickType_t timeout);
@@ -262,21 +266,21 @@ class WaveshareDuplexMicrophone : public microphone::Microphone, public Componen
     TaskHandle_t task_handle_{nullptr};
 
     std::atomic<int> active_listeners_{0};
-    std::atomic<float> aec_gain_{8.0f};
+    std::atomic<float> aec_gain_{14.0f};
     std::atomic<int> aec_nlp_target_{1};  // AEC_NLP_LEVEL_AGGR
 
     std::atomic<int> aec_mode_{AEC_MODE_FD_HIGH_PERF};
     std::atomic<int> aec_filter_length_{4};
     std::atomic<int> aec_ref_offset_{0};
     std::atomic<float> aec_ref_gain_{2.0f};
-    std::atomic<int> mic_mode_{MIC_MODE_MIC1};
+    std::atomic<int> mic_mode_{MIC_MODE_MIC2};
     std::atomic<int> ref_source_{REF_SOURCE_HW};
-    std::atomic<int> audio_frontend_{FRONTEND_AFE};
+    std::atomic<int> audio_frontend_{FRONTEND_EC};
     std::atomic<int> afe_kind_{AFE_KIND_FD};
     // NS mode (AfeNsMode). Off by default: NSNet2 hard-gates and wrecks STT audio.
     std::atomic<int> afe_ns_{AFE_NS_OFF};
     std::atomic<bool> afe_agc_{false};
-    std::atomic<float> barge_in_level_{200.0f};
+    std::atomic<float> barge_in_level_{5000.0f};
     std::atomic<uint32_t> speech_events_{0};
     bool barge_active_{false};
     std::atomic<int> afe_kind_eff_{AFE_KIND_FD};

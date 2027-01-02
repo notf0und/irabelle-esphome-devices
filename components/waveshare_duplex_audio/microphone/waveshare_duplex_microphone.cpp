@@ -1,5 +1,7 @@
 #include "waveshare_duplex_microphone.h"
 #include "stop_samples.h"
+#include "echo_canceller.h"
+#include <esp_memory_utils.h>
 
 #ifdef USE_ESP32
 
@@ -386,7 +388,7 @@ void WaveshareDuplexMicrophone::set_mic_mode(int mode) {
 }
 
 void WaveshareDuplexMicrophone::set_audio_frontend(int mode) {
-  if (mode != FRONTEND_AEC && mode != FRONTEND_AFE) {
+  if (mode != FRONTEND_AEC && mode != FRONTEND_AFE && mode != FRONTEND_EC) {
     ESP_LOGW(MIC_TAG, "Ignoring invalid audio frontend: %d", mode);
     return;
   }
@@ -1051,12 +1053,15 @@ void WaveshareDuplexMicrophone::process_with_afe_() {
 
     float in_rms = 0.0f;
     float ch_acc[RX_CHANNELS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // "AEC Mic Mode" = mic2 feeds the AFE from MIC2, which hears less of the
+    // speaker distortion on this board; every other mode uses MIC1.
+    const uint32_t afe_mic = this->mic_mode_.load() == MIC_MODE_MIC2 ? CH_MIC2 : CH_MIC1;
     for (int i = 0; i < feed_n; ++i) {
       for (uint32_t c = 0; c < RX_CHANNELS; ++c) {
         float cv = (float) rx_buf[(size_t) i * RX_CHANNELS + c];
         ch_acc[c] += cv * cv;
       }
-      int16_t mic1 = rx_buf[(size_t) i * RX_CHANNELS + CH_MIC1];
+      int16_t mic1 = rx_buf[(size_t) i * RX_CHANNELS + afe_mic];
       int16_t *dst = feed_buf + (size_t) i * (size_t) ch_num;
       dst[0] = mic1;
       if (ch_num > 1) dst[1] = ref_buf[i];
@@ -1198,6 +1203,100 @@ void WaveshareDuplexMicrophone::afe_fetch_task(void *param) {
 
 
 
+// Our own canceller (echo_canceller.h): no esp-sr, hardware reference only.
+void WaveshareDuplexMicrophone::process_with_ec_() {
+  using namespace echo_canceller;
+  struct Buffers { float mic[BLOCK], ref[BLOCK], out[BLOCK]; };
+  auto alloc = [](size_t n) -> void * {
+    void *p = heap_caps_aligned_alloc(16, n, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    return p != nullptr ? p : heap_caps_aligned_alloc(16, n, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+  };
+  const uint32_t ratio = this->parent_->get_decimation_ratio();
+  const size_t read_frames = (size_t) BLOCK * ratio, rx_bytes = read_frames * RX_CHANNELS * sizeof(int16_t);
+  auto *fast = (Fast *) alloc(sizeof(Fast));
+  auto *rx_buf = (int16_t *) alloc(rx_bytes);
+  auto *buf = (Buffers *) alloc(sizeof(Buffers));
+  auto *state = (State *) heap_caps_aligned_alloc(16, sizeof(State), MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+  if (fast == nullptr || rx_buf == nullptr || buf == nullptr || state == nullptr) {
+    ESP_LOGE(MIC_TAG, "Echo canceller: out of memory - using the AFE instead");
+    this->audio_frontend_.store(FRONTEND_AFE);
+  } else {
+    EchoCanceller ec;
+    ec.init(fast, state);
+    ESP_LOGI(MIC_TAG, "Echo canceller ready (%s, %d ms tail, working set %s, internal free %u)",
+             this->mic_mode_.load() == MIC_MODE_MIC2 ? "mic2" : "mic1", PARTS * BLOCK / 16,
+             esp_ptr_internal(fast) ? "internal" : "PSRAM",
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    const uint32_t cfg_gen = this->aec_config_gen_.load();
+    uint32_t n_active = 0, n_all = 0, us_max = 0;
+    uint64_t us_active = 0, us_pre = 0;
+    while (this->audio_frontend_.load() == FRONTEND_EC && this->aec_config_gen_.load() == cfg_gen) {
+      if (this->read_capture_(rx_buf, rx_bytes, pdMS_TO_TICKS(200)) == 0) {
+        this->rx_empty_.fetch_add(1);
+        continue;
+      }
+      this->rx_frames_.fetch_add(1);
+      const int64_t t0 = esp_timer_get_time();
+      decimate_tdm_in_place(rx_buf, read_frames, BLOCK, ratio, this->fir_mask_());
+      this->inject_test_speech_(rx_buf, BLOCK);
+      this->send_tap_(rx_buf, BLOCK);
+      log_mic_rate(BLOCK, this->output_sample_rate_);
+      const uint32_t mic = this->mic_mode_.load() == MIC_MODE_MIC2 ? CH_MIC2 : CH_MIC1;
+      float acc[RX_CHANNELS] = {};
+      for (int i = 0; i < BLOCK; ++i) {
+        const int16_t *f = rx_buf + (size_t) i * RX_CHANNELS;
+        for (uint32_t c = 0; c < RX_CHANNELS; ++c) acc[c] += (float) f[c] * (float) f[c];
+        buf->mic[i] = f[mic];
+        buf->ref[i] = f[CH_REF];
+      }
+      for (uint32_t c = 0; c < RX_CHANNELS; ++c) this->ch_rms_[c].store(sqrtf(acc[c] / BLOCK));
+      const float in_rms = sqrtf(acc[mic] / BLOCK);
+      this->aec_in_rms_.store(in_rms);
+
+      const int64_t t1 = esp_timer_get_time();
+      ec.process(buf->mic, buf->ref, buf->out);
+      const uint32_t us = (uint32_t) (esp_timer_get_time() - t1);
+      us_pre += (uint64_t) (t1 - t0);
+      if (ec.active()) {
+        n_active++;
+        us_active += us;
+        us_max = std::max(us_max, us);
+      }
+
+      const float gain = this->aec_gain_.load();
+      std::vector<uint8_t> chunk(BLOCK * sizeof(int16_t));
+      auto *dst = reinterpret_cast<int16_t *>(chunk.data());
+      float o = 0.0f;
+      for (int i = 0; i < BLOCK; ++i) {
+        const float v = std::max(-32768.0f, std::min(32767.0f, buf->out[i] * gain));
+        dst[i] = (int16_t) v;
+        o += v * v;
+      }
+      const float out_rms = sqrtf(o / BLOCK);
+      this->aec_out_rms_.store(out_rms);
+      this->aec_suppress_db_.store(in_rms > 1e-3f ? 20.0f * log10f(std::max(out_rms, 1e-3f) / in_rms) : 0.0f);
+      if (out_rms >= this->barge_in_level_.load()) {
+        if (!this->barge_active_) this->speech_events_.fetch_add(1);
+        this->barge_active_ = true;
+      } else if (out_rms < this->barge_in_level_.load() * 0.6f) {
+        this->barge_active_ = false;
+      }
+      if (this->active_listeners_.load() > 0) this->data_callbacks_.call(chunk);
+
+      if (++n_all % 625 == 0) {  // 10 s
+        ESP_LOGI(MIC_TAG, "Echo canceller: avg %.1f ms, max %.1f ms per 16 ms (%" PRIu32 "%% of the time active); decimate avg %.1f ms",
+                 n_active ? us_active / 1000.0f / n_active : 0.0f, us_max / 1000.0f, n_active * 100 / 625, us_pre / 625000.0f);
+        n_active = us_max = 0;
+        us_active = us_pre = 0;
+      }
+    }
+  }
+  heap_caps_free(fast);
+  heap_caps_free(rx_buf);
+  heap_caps_free(buf);
+  heap_caps_free(state);
+}
+
 [[noreturn]] void WaveshareDuplexMicrophone::mic_task(void *param) {
   auto *self = (WaveshareDuplexMicrophone *) param;
 
@@ -1224,6 +1323,11 @@ void WaveshareDuplexMicrophone::afe_fetch_task(void *param) {
   }
 
   while (true) {
+    if (self->get_audio_frontend() == FRONTEND_EC) {
+      self->process_with_ec_();
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
     if (self->get_audio_frontend() == FRONTEND_AFE) {
       self->process_with_afe_();
       vTaskDelay(pdMS_TO_TICKS(100));

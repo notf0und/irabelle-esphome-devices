@@ -13,8 +13,13 @@ void RestoreText::control(const std::string &value) {
     parent_->on_text_changed_();
 }
 
+// One key per stream: with a shared key, two streams overwrote each other's target.
+std::string StreamMicrophone::nvs_key_(const std::string &key) const {
+  return ip_text_ == nullptr ? key : key + "/" + ip_text_->get_name().c_str();
+}
+
 void StreamMicrophone::save_nvs_(const std::string &key, const std::string &value) {
-  uint32_t hash = fnv1_hash(key);
+  uint32_t hash = fnv1_hash(this->nvs_key_(key));
   auto pref = global_preferences->make_preference<uint8_t[256]>(hash);
   size_t len = std::min(value.size(), (size_t) 255);
   uint8_t buf[256];
@@ -24,15 +29,12 @@ void StreamMicrophone::save_nvs_(const std::string &key, const std::string &valu
 }
 
 void StreamMicrophone::restore_nvs_() {
-  ip_pref_ = global_preferences->make_preference<uint8_t[256]>(fnv1_hash("stream_mic_ip"));
-  port_pref_ = global_preferences->make_preference<uint8_t[256]>(fnv1_hash("stream_mic_port"));
-
   auto restore_text = [this](RestoreText *text, const std::string &nvs_key) {
     if (text == nullptr)
       return;
     std::string value = text->get_initial_value();
     uint8_t buf[256];
-    auto pref = global_preferences->make_preference<uint8_t[256]>(fnv1_hash(nvs_key));
+    auto pref = global_preferences->make_preference<uint8_t[256]>(fnv1_hash(this->nvs_key_(nvs_key)));
     if (pref.load(&buf)) {
       size_t len = buf[0];
       if (len > 0 && len <= 255)

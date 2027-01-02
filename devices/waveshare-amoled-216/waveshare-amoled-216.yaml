@@ -84,7 +84,7 @@ globals:
    - id: aec_gain_db
      type: float
      restore_value: yes
-     initial_value: '3.5'
+     initial_value: '14.0'
 
    # 0 = normal, 1 = aggressive, 2 = very_aggressive. The optional
    # "AEC NLP Level" select in waveshare-advanced-audio.yaml writes here; the
@@ -96,7 +96,7 @@ globals:
 
    - id: mic_analog_gain_db
      type: float
-     initial_value: '30.0'
+     initial_value: '18.0'   # 30 dB let the speaker clip the microphone during replies
 
    - id: va_active
      type: bool
@@ -104,6 +104,13 @@ globals:
 
    - id: client_connected
      type: bool
+     initial_value: 'false'
+
+   # True while a request is being said. "Stop" then needs a higher score and must be said on
+   # its own: "tell me a story" and "turn off ..." sound like it and cut requests off.
+   - id: request_being_said
+     type: bool
+     restore_value: no
      initial_value: 'false'
 
    - id: wake_word_enabled
@@ -223,29 +230,17 @@ esp32:
   variant: esp32s3
   flash_size: 16MB
 
-  # Custom partition table: 2 MB `model` partition at 0xD90000 for the ESP-SR
-  # models. Installing it needs ONE USB flash of the factory image plus
-  # srmodels.bin - see docs/waveshare-amoled-216.md. OTA updates keep working
-  # afterwards and never touch the model or nvs partitions.
-  # Flashing only the app (normal `esphome upload`) would land in the old slot
-  # layout, so do the USB flash first. No-USB alternative: delete this line and
-  # run `scripts/pack-models.sh --emit-blob` so the models travel in the app.
-  # Local copy of partitions.csv - ESPHome resolves it next to this file
-  # (it ships in this repository) or, failing that, in your config directory.
-  # See docs/waveshare-amoled-216.md for the one-time USB flash it requires.
-  partitions: partitions.csv
-
-  # ── ESP-SR model partition (NSNet2 noise suppression / VADNet) ─────────────
-  # 2 MB "model" partition (partitions.csv) holding the raw srmodels.bin that
-  # esp-sr memory-maps. micro_wake_word keeps its own wake word — that lives in
-  # the app and is completely unaffected.
+  # ESPHome's standard partition table is used. Only ESP-SR's neural noise suppression
+  # (off by default) needs the 2 MB "model" partition of partitions.csv: see "ESP-SR
+  # noise suppression" in docs/waveshare-amoled-216.md. Boards already flashed with that
+  # table keep it, and OTA updates work on both.
 
   framework:
     type: esp-idf
     version: recommended
     components:
 
-      - espressif/esp-sr==2.4.3
+      - espressif/esp-sr==3.0.0
     sdkconfig_options:
       CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
@@ -308,7 +303,7 @@ esp32:
 esphome:
   id: ${id}
   name: ${name}
-  min_version: 2026.11.1
+  min_version: 2026.12.3
   friendly_name: ${friendly_name}
   name_add_mac_suffix: ${name_add_mac_suffix}
   on_boot:
@@ -451,7 +446,8 @@ audio_adc:
     # Analog PGA gain applied before the ADC (0-37.5 dB). This is the right
     # place to add level: digital post-gain only amplifies quantisation noise.
     # Tune live with the "Mic Analog Gain" number; keep the two in sync.
-    mic_gain: 30
+    # 18 dB on MIC2: the most that does not clip while a reply plays.
+    mic_gain: 18
 
 # Microphone via duplex I2S TDM (reads ES7210 slot 0 = MIC1)
 stream_microphone:
@@ -477,7 +473,7 @@ microphone:
     # The AFE runs WITHOUT AGC by default (like the vendor firmware), so this is
     # the knob that sets the level for the wake word and for STT.
     # 8.0 suited the old esp_aec path; on the AFE output it clips loud syllables.
-    aec_gain: 3.5
+    aec_gain: 14
     aec_nlp: aggressive
     on_data:
       - lambda: |-
@@ -893,7 +889,8 @@ sensor:
   # those rising edges (done in the mic component, free - no VAD model) and
   # polling them lets a plain template automation stop the announcement without
   # new entity plumbing. Tune with the "Barge-in Level" number (in
-  # waveshare-advanced-audio.yaml); the component default is 200.
+  # waveshare-advanced-audio.yaml); the component default is 5000,
+  # which leaves only the word "Stop" to interrupt a reply.
   - platform: template
     name: "Barge-in Events"
     id: ${id}_barge_in_events
@@ -1265,6 +1262,9 @@ voice_assistant:
         id: main_page
     - lvgl.widget.hide:
         id: topbar
+    - lambda: |-
+        id(request_being_said) = true;
+        id(stop)->set_probability_cutoff(102);   // 0.40; normal_stop_word restores it
     - micro_wake_word.enable_model: stop
     - mixer_speaker.apply_ducking:
         id: ${id}_media_speaker
@@ -1336,6 +1336,29 @@ voice_assistant:
 
   on_stt_end:
     - logger.log: 'VOICE_ASSISTANT: on_stt_end'
+    - script.execute: normal_stop_word
+    # Only "Stop" was said (after a false wake-up, or to end a question): no answer wanted.
+    - if:
+        condition:
+          lambda: |-
+            std::string word;
+            bool only_stop = false;
+            for (char c : x + " ") {
+              if (isalpha((unsigned char) c)) {
+                word += (char) tolower((unsigned char) c);
+              } else if ((unsigned char) c >= 0x80 || isdigit((unsigned char) c)) {
+                return false;
+              } else if (!word.empty()) {
+                if (word != "stop")
+                  return false;
+                only_stop = true;
+                word.clear();
+              }
+            }
+            return only_stop;
+        then:
+          - logger.log: 'Only "Stop" was said: cancelling the request'
+          - voice_assistant.stop:
     - lambda: |-
         // The transcript HA acts on replaces the live guesses. From here on the
         // only announcement audio is this answer, so its clock starts now.
@@ -1455,6 +1478,8 @@ micro_wake_word:
   id: mww
   microphone: ${id}_microphone
   stop_after_detection: false
+  # Core 1 is busy with the echo canceller; core 0 is mostly idle.
+  task_core: 0
   models:
     - model: 'https://github.com/kahrendt/microWakeWord/releases/download/okay_nabu_20241226.3/okay_nabu.json'
       id: okay_nabu
@@ -1463,7 +1488,7 @@ micro_wake_word:
     - model: 'https://github.com/kahrendt/microWakeWord/releases/download/stop/stop.json'
       id: stop
       internal: true
-      probability_cutoff: 0.40
+      probability_cutoff: 0.15
       sliding_window_size: 2
   vad:
     model: 'https://github.com/esphome/micro-wake-word-models/raw/main/models/v2/vad.json'
@@ -1491,7 +1516,13 @@ micro_wake_word:
                     condition:
                       voice_assistant.is_running:
                     then:
-                      - voice_assistant.stop:
+                      - if:
+                          condition:
+                            lambda: 'return wake_word == "Stop" && id(request_being_said);'
+                          then:
+                            - script.execute: stop_if_said_alone
+                          else:
+                            - voice_assistant.stop:
                     else:
                       # If timer is ringing, stop it
                       - if:
@@ -1506,7 +1537,9 @@ micro_wake_word:
                                   media_player.is_announcing:
                                     id: ${id}_media_player
                                 then:
+                                  # Without "announcement" this stops the music, not the reply.
                                   - media_player.stop:
+                                      announcement: true
                                       id: ${id}_media_player
                                 else:
                                   # Normal wake word → start voice assistant.
@@ -1549,10 +1582,58 @@ script:
                 id(${id}_speaker).play((const uint8_t *) chunk, sizeof(chunk), pdMS_TO_TICKS(200));
             - delay: 90ms
 
+  # "Stop" must keep working until the reply has been played to its end. on_end gives up
+  # waiting for that after 8 s, and used to switch "Stop" off in the middle of a long reply.
+  - id: stop_word_off_when_quiet
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - not:
+                  media_player.is_announcing:
+                    id: ${id}_media_player
+              - not:
+                  speaker.is_playing:
+                    id: ${id}_announcement_resampler_speaker
+              - not:
+                  switch.is_on: ${id}_stop_word_test
+              - lambda: 'return !id(timer_ringing);'
+      - micro_wake_word.disable_model: stop
+
+  - id: normal_stop_word
+    then:
+      - lambda: |-
+          id(request_being_said) = false;
+          id(stop)->set_probability_cutoff((uint8_t) (id(${id}_stop_word_cutoff).state * 255.0f + 0.5f));
+
+  # "Stop" during a request: cancel only if nothing else is said in the next second.
+  - id: stop_if_said_alone
+    mode: restart
+    then:
+      - delay: 1000ms
+      - if:
+          condition:
+            and:
+              - voice_assistant.is_running:
+              - lambda: 'return id(request_being_said);'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(mww)->last_detection_was_alone();'
+                then:
+                  - logger.log: '"Stop" said on its own: cancelling the request'
+                  - voice_assistant.stop:
+                else:
+                  - logger.log: 'Sounded like "Stop" inside a request: ignored'
+
   - id: start_wake_word
     then:
+      - script.execute: normal_stop_word
       - logger.log: "Starting wake word detection"
-      - micro_wake_word.disable_model: stop
+      - script.execute: stop_word_off_when_quiet
       - micro_wake_word.start:
       - lambda: 'id(wake_word_enabled) = true;'
       # Keep UI in sync with the flag: enabled → theme accent bar, hidden when
@@ -1911,13 +1992,16 @@ script:
 external_components:
   # Every component this device needs ships in this repository:
   #   components/axp2101               PMU: charger defaults, charging switch, 10% floor
-  #   components/waveshare_duplex_audio ES7210/ES8311 duplex I2S + ESP-SR AFE + barge-in
+  #   components/waveshare_duplex_audio ES7210/ES8311 duplex I2S + echo canceller / ESP-SR AFE
   #   components/lvgl_screenshot        framebuffer screenshot over HTTP (:8080)
   #   components/stream_microphone      raw mic streaming to a TCP host
   #   components/sh_radio               internet-radio directory + favourites
   #   components/resampler              patched stock resampler (stream rate changes)
   #   components/live_captions          live request text + word-by-word reply captions
   #   components/spi_bounce             keeps the display drawing when internal RAM runs low
+  #   components/micro_wake_word        ESPHome 2026.12.3's own, with two changes: "Stop" skips
+  #                                     the voice check (VAD), and recent_loudness.h tells a
+  #                                     "Stop" said on its own from one inside a sentence
   - source:
       type: git
       url: https://github.com/notf0und/irabelle-esphome-devices
@@ -1932,6 +2016,7 @@ external_components:
       - resampler
       - live_captions
       - spi_bounce
+      - micro_wake_word
     refresh: 1d
 
 live_captions:
@@ -2282,7 +2367,7 @@ number:
     icon: mdi:tune-vertical
     optimistic: true
     restore_value: true
-    initial_value: 0.40
+    initial_value: 0.15
     min_value: 0.05
     max_value: 0.95
     step: 0.01
@@ -2387,11 +2472,13 @@ select:
     options:
       - "aec"
       - "afe"
-    initial_option: "afe"
+      - "echo canceller"
+    initial_option: "echo canceller"
     set_action:
       then:
         - lambda: |-
             if (x == "afe") id(${id}_microphone)->set_audio_frontend(1);
+            else if (x == "echo canceller") id(${id}_microphone)->set_audio_frontend(2);
             else id(${id}_microphone)->set_audio_frontend(0);
 
   # AEC reference source:

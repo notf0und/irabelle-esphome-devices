@@ -46,6 +46,7 @@ class StreamMicrophone : public Component {
  protected:
   bool setup_socket_();
   void restore_nvs_();
+  std::string nvs_key_(const std::string &key) const;
   void save_nvs_(const std::string &key, const std::string &value);
 
   std::string target_ip_{"127.0.0.1"};
@@ -57,9 +58,6 @@ class StreamMicrophone : public Component {
 
   struct sockaddr_storage dest_addr_{};
   std::unique_ptr<socket::Socket> socket_{nullptr};
-
-  ESPPreferenceObject ip_pref_;
-  ESPPreferenceObject port_pref_;
 };
 
 }  // namespace stream_microphone

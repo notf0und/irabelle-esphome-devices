@@ -33,7 +33,7 @@ docs/                      user-facing guides
    | `apps/` | `devices/waveshare-amoled-216/apps/` |
    | `packages/common/*.yaml` | `packages/common/` |
    | `packages/devices/waveshare/` | `packages/devices/waveshare/` |
-   | `custom_components/{axp2101,waveshare_duplex_audio,lvgl_screenshot,stream_microphone,sh_radio,resampler,live_captions,spi_bounce}` | `components/` |
+   | `custom_components/{axp2101,waveshare_duplex_audio,lvgl_screenshot,stream_microphone,sh_radio,resampler,live_captions,spi_bounce,micro_wake_word}` | `components/` |
    | `sounds/nabu/` | `devices/waveshare-amoled-216/sounds/` |
    | `partitions.csv`, `srmodels.bin`, `scripts/` | `devices/waveshare-amoled-216/` |
 
@@ -138,10 +138,17 @@ packages:
   device: !include ../../irabelle-esphome-devices/devices/waveshare-amoled-216/waveshare-amoled-216.yaml
 external_components:
   - source: {type: local, path: ../../irabelle-esphome-devices/components}
-    components: [axp2101, waveshare_duplex_audio, lvgl_screenshot, stream_microphone, sh_radio, resampler, live_captions, spi_bounce]
+    components: [axp2101, waveshare_duplex_audio, lvgl_screenshot, stream_microphone, sh_radio, resampler, live_captions, spi_bounce, micro_wake_word]
 ```
 
 Switch back to `github://…@main` (or a tag) before you call it released.
+
+## The `micro_wake_word` copy
+
+It is ESPHome's own component with a few lines added, all marked `LOCAL`, plus
+`recent_loudness.h`. It follows one ESPHome version (see the comment in the device
+package), so when a newer ESPHome does not build with it, copy the component again from
+that version and put the `LOCAL` lines back.
 
 ## Model blob / partition table
 
@@ -156,5 +163,6 @@ docker exec esphome bash /config/irabelle-esphome-devices/devices/waveshare-amol
 `ESPHOME_CONFIG_DIR=...`). Commit the new blob and mention in the release notes
 that users must flash it at `0xD90000` over USB.
 
-The partition table is stable; changing it means every user has to repeat the
-one-time USB flash.
+Both are optional since v1.2.0: only ESP-SR's noise suppression uses them. Boards
+installed before that still have the custom table, so keep the firmware under its
+6912K app slots.

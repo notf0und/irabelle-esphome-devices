@@ -98,7 +98,8 @@ number:
         - lambda: 'id(${id}_microphone)->set_barge_in_level(x);'
     lambda: 'return id(${id}_microphone)->get_barge_in_level();'
 
-  # [esp_aec path only] ignored while "Audio Frontend" = afe.
+  # Which microphone the front-end listens to. The mix and dual modes only exist for
+  # "Audio Frontend" = aec; the other two use mic2 when it is selected, else mic1.
 
 select:
   - platform: template
@@ -114,7 +115,7 @@ select:
       - "dual mic1"
       - "dual mic2"
       - "dual avg"
-    initial_option: "mic1"
+    initial_option: "mic2"
     set_action:
       then:
         - lambda: |-
@@ -475,7 +476,9 @@ text_sensor:
     icon: mdi:waveform
     update_interval: 30s
     lambda: |-
-      return id(${id}_microphone)->get_audio_frontend() == 1 ? std::string("afe") : std::string("aec");
+      return id(${id}_microphone)->get_audio_frontend() == 1   ? std::string("afe")
+             : id(${id}_microphone)->get_audio_frontend() == 2 ? std::string("echo canceller")
+                                                               : std::string("aec");
 
   # AFE scenario actually in use. Differs from the "AFE Type" select when "vc"
   # was requested but no NSNet model is available: VC needs it, so the firmware

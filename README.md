@@ -7,7 +7,7 @@ you pick up my updates by reinstalling.
 
 | Device | Package to include | First flash |
 |--------|--------------------|-------------|
-| **Waveshare ESP32-S3-Touch-AMOLED-2.16** (voice satellite: mic array, speaker, 2.16" AMOLED UI, internet radio) | `devices/waveshare-amoled-216/waveshare-amoled-216.yaml` | **USB once** — custom partition table + ESP-SR model blob ([guide](docs/waveshare-amoled-216.md)) |
+| **Waveshare ESP32-S3-Touch-AMOLED-2.16** (voice satellite: mic array, speaker, 2.16" AMOLED UI, internet radio) | `devices/waveshare-amoled-216/waveshare-amoled-216.yaml` | **USB once**, a normal ESPHome install ([guide](docs/waveshare-amoled-216.md)) |
 | **GL-S10 Bluetooth proxy** (BLE gateway, 3 LEDs) | `devices/gl-s10/gl-s10-bt-proxy.yaml` | **UART once** — stock Tuya firmware ([guide](docs/gl-s10.md)) |
 
 ## Install (90 seconds)
@@ -69,9 +69,8 @@ The copies in [`examples/`](examples/) also show the optional hardening
 
 ### 3. First flash (once per board)
 
-Follow the device guide — the Waveshare needs a one-time USB flash of the
-partition table and the ESP-SR models, the GL-S10 needs its case opened and a
-UART flash:
+Follow the device guide — the Waveshare is flashed once over USB, the GL-S10 needs
+its case opened and a UART flash:
 
 - [Waveshare ESP32-S3-Touch-AMOLED-2.16](docs/waveshare-amoled-216.md)
 - [GL-S10 Bluetooth proxy](docs/gl-s10.md)
@@ -87,9 +86,8 @@ discovered ESPHome device. Add it with the `api_key` from `secrets.yaml`.
 
 ESPHome clones this repository when it compiles your device and caches the
 checkout under `.esphome/packages/…`. Git sources declare `refresh: 1d`, so the
-next build after that picks up whatever changed here (packages, components,
-sound files, and the model blob for the Waveshare — the blob itself is only
-flashed over USB, see its guide).
+next build after that picks up whatever changed here (packages, components and
+sound files).
 
 - **To update a device:** open it in the dashboard and hit **Install** again.
   Nothing in your own file changes — you keep your substitutions.
@@ -125,15 +123,14 @@ apps, settings, internet radio).
 
 Audio pipeline highlights:
 
-- ESP-SR AFE fed `"MR"` (microphone + hardware AEC reference). NSNet2 noise
-  suppression is available from a dedicated 2 MB `model` flash partition, but off
-  by default: it clipped words and hurt speech recognition.
-- `fd` AEC profile with aggressive NLP; `vc` is refused because it crashes
-  ESP-SR on this hardware.
-- Energy barge-in on the echo-cancelled output, so you can talk over an answer
-  to stop it.
-- Post-AEC gain and NLP settings persist across reboots (`AEC Gain` 3.5,
-  aggressive NLP by default).
+- Its own echo canceller (a frequency-domain Kalman filter using the hardware
+  reference), on the second microphone at an input gain that does not clip while
+  the speaker plays. When nothing plays, the microphone signal is left untouched.
+- Say "Stop" at any point of an answer to end it. Other sounds do not interrupt it.
+- While you are making a request, "Stop" cancels only when it is said on its own, so
+  "tell me a story" is not cut off.
+- The ESP-SR AFE (`fd` canceller, optional NSNet2 noise suppression from an
+  optional `model` partition) is still there as an alternative: `Audio Frontend`.
 
 Extra features documented in [its guide](docs/waveshare-amoled-216.md):
 live captions with the spoken word highlighted,
@@ -151,8 +148,13 @@ button. Ethernet is available on v2.3 boards (commented in the package).
 ## License
 
 MIT — see [LICENSE](LICENSE). The device configuration is my own work; the
-custom components are derived from ESPHome (MIT) and Espressif's ESP-SR, and the
+custom components are derived from ESPHome and Espressif's ESP-SR, and the
 GL-S10 layout follows [blakadder's bluetooth-proxies](https://github.com/blakadder/bluetooth-proxies)
 (MIT). The audio prompts in `devices/waveshare-amoled-216/sounds/` come from the
 [Home Assistant Voice PE](https://github.com/esphome/home-assistant-voice-pe)
 (MIT/Apache-2.0); they are included so the build is reproducible offline.
+
+`components/micro_wake_word` and `components/resampler` are modified copies of
+ESPHome's own components and keep
+[ESPHome's license](https://github.com/esphome/esphome/blob/dev/LICENSE): GPLv3 for
+the C++ files, MIT for the Python files.

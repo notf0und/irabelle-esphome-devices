@@ -7,9 +7,9 @@ A full-duplex voice satellite for Home Assistant Assist:
   reference**.
 - **Speaker**: ES8311 DAC + 3 W amplifier. Both directions share one I2S port,
   which lets the wake word keep listening while the answer plays.
-- **Audio front-end**: ESP-SR AFE fed `"MR"` (microphone + hardware reference),
-  NSNet2 noise suppression loaded from a dedicated flash partition, `fd` echo
-  canceller with aggressive NLP, energy barge-in so you can talk over an answer.
+- **Audio front-end**: its own echo canceller fed by the second microphone and the
+  hardware reference, so "Stop" is heard over an answer. The ESP-SR AFE, with
+  optional NSNet2 noise suppression from a flash partition, can be selected instead.
 - **Display**: 2.16" 480×480 AMOLED with a custom LVGL UI (clock, weather, apps,
   settings, internet radio, volume overlay).
 - **Power**: AXP2101 PMU with charger defaults that match the vendor firmware, a
@@ -46,31 +46,12 @@ The LVGL framebuffer is also served as a JPEG on `http://<device-ip>:8080/screen
 
 ## First flash (once per board)
 
-This device is **not** a stock ESPHome target: it needs a custom partition table
-and a 2 MB `model` partition for the ESP-SR models. That cannot be done over
-OTA, so every board needs one USB flash. After it, everything is OTA.
-
-Why:
-
-| Partition | Offset | Size | Purpose |
-|-----------|--------|------|---------|
-| `app0` | `0x10000` | 6912K | firmware, slot A |
-| `app1` | `0x6D0000` | 6912K | firmware, slot B (OTA) |
-| `model` | `0xD90000` | 2M | `srmodels.bin` (NSNet2 noise suppression), mmap'd by ESP-SR |
-| `nvs` | `0xF90000` | 448K | WiFi credentials + restored settings (unchanged offset) |
-
-The partition table itself ships in this repository
-(`devices/waveshare-amoled-216/partitions.csv`) and the device package points
-ESPHome at it, so you do not have to copy it — see the two flashes below.
-
-### 1. Flash the factory image over USB
-
-Either:
+A new board needs one USB flash to get ESPHome on it, like any other ESPHome device.
+After it, everything is OTA. Either:
 
 - **ESPHome dashboard (browser Web Serial)**: plug the board into the computer
   running the browser, then **Install → Connect the board to a USB port of your
-  computer**, pick the serial port and wait. The dashboard builds and writes the
-  factory image (bootloader + partition table + app).
+  computer**, pick the serial port and wait.
 - **Manual**: **Install → Manual download**, pick the **Factory** format, then
   flash the `.bin` with [ESPHome Web](https://web.esphome.io/) or:
 
@@ -79,32 +60,10 @@ Either:
     write-flash 0x0 firmware.factory.bin
   ```
 
-At this point the device boots, joins WiFi and can be added to Home Assistant —
-but the `model` partition only contains a 4-byte placeholder, so noise
-suppression is off. Do step 2.
+Boards installed with v1.1.0 or older have a custom partition table with a `model`
+partition. Nothing has to be done: they keep it, and OTA updates work as before.
 
-### 2. Write the ESP-SR model blob
-
-No UI can write a data partition, so this is one `esptool` command with the blob
-from this repository:
-
-```bash
-# download the blob (626 KB) from
-#   https://raw.githubusercontent.com/notf0und/irabelle-esphome-devices/main/devices/waveshare-amoled-216/srmodels.bin
-esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
-  write-flash 0xD90000 srmodels.bin
-```
-
-> ⚠️ Always write the blob **after** the factory image. The factory image is
-> `0xD90004` bytes, i.e. it ends 4 bytes inside the `model` partition; flashing
-> it after the blob would overwrite the blob header.
-
-> If you run ESPHome in Docker/compose on your own host, the bundled script does
-> both steps (and reads the image list from the build): see
-> [`devices/waveshare-amoled-216/scripts/flash-usb.sh`](../devices/waveshare-amoled-216/scripts/flash-usb.sh)
-> (`--build-root /config/.esphome/build --models …/srmodels.bin`).
-
-### 3. Verify
+### Verify
 
 ```bash
 esphome logs your-device.yaml --device <ip>
@@ -112,27 +71,34 @@ esphome logs your-device.yaml --device <ip>
 
 - `ES7210 for AEC: 0x01 0x..->0x.. (ADC clocks on …) — slot order MIC1, MIC3, MIC2, MIC4`
   → the echo reference works.
-- `AFE ready: kind=fd, … ref=hw, agc=off, ns=on, se=off, models=yes` → tuned
-  defaults applied.
-- `AFE: loaded esp-sr models from the 'model' partition (2 models, 2048 KiB)`
-  → step 2 worked.
-
-If you instead see `AFE: 'model' partition present but empty/invalid`, repeat
-step 2.
+- `Echo canceller: avg … ms, max … ms per 16 ms` every 10 s → the default front-end
+  is running.
 
 ## Updates
 
-OTA only: reinstall from the dashboard, or `esphome upload <file>.yaml`. OTA
-never touches `model` or `nvs`, so the models and your WiFi credentials survive.
-Only redo the USB flash if the partition table or the model version changes
-(that is called out in the release notes when it happens).
+OTA only: reinstall from the dashboard, or `esphome upload <file>.yaml`. Your WiFi
+credentials and settings survive.
 
 ## Tuning the audio front-end
 
-The device ships with the tuned defaults (AEC gain 3.5, NLP aggressive, `fd`
-canceller, hardware reference, noise suppression off, barge-in threshold 200 with
-a 2.5 s guard). The AEC gain is remembered on the device, so a board that ran an
-older version keeps its old value until you change it.
+The device ships with the tuned defaults:
+
+| Setting | Default | Why |
+|---------|---------|-----|
+| `Audio Frontend` | `echo canceller` | hears "Stop" over an answer more often than the ESP-SR one |
+| `AEC Mic Mode` | `mic2` | the speaker reaches it with less distortion |
+| `Mic Analog Gain` | 18 dB | at 30 dB the speaker clipped the microphone, which no canceller can repair |
+| `AEC Gain` | 14 | makes up for the lower input gain |
+| `Stop Word Cutoff` | 0.15 | while an answer plays; 0.40 is used while you make a request |
+| `Barge-in Level` | 5000 | off in practice: any sound could end an answer. 200 brings it back |
+
+**`AEC Gain` and `Stop Word Cutoff` are remembered on the device**, so a board that ran
+an older version keeps its old values until you change them: set them to 14 and 0.15
+once.
+
+If you use speaker recognition, enrol the voices again after changing the microphone,
+the gain or the front-end: the same voice sounds different to it.
+
 Everything is readable/writable from Home Assistant if you include the extra
 package — add this line under `packages:` in your config:
 
@@ -206,6 +172,32 @@ The radios app plays stream URLs on the device itself. Two gotchas:
   option **“Allow the device to make Home Assistant service calls”** for this
   device (off by default). The radio app uses that for some stations.
 
+### ESP-SR noise suppression
+
+Not needed, and not recommended: it clipped words and hurt speech recognition. It only
+works with `Audio Frontend` set to `afe`, and it is the only thing that needs a custom
+partition table, with a 2 MB `model` partition at `0xD90000`. To try it:
+
+1. Copy [`partitions.csv`](../devices/waveshare-amoled-216/partitions.csv) next to your
+   device YAML and add this to it:
+
+   ```yaml
+   esp32:
+     partitions: partitions.csv
+   ```
+
+2. Flash the factory image over USB, as in [First flash](#first-flash-once-per-board).
+3. Then, always **after** the factory image, write the
+   [models](https://raw.githubusercontent.com/notf0und/irabelle-esphome-devices/main/devices/waveshare-amoled-216/srmodels.bin):
+
+   ```bash
+   esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
+     write-flash 0xD90000 srmodels.bin
+   ```
+
+4. Set `Audio Frontend` to `afe`, and `AFE NS` to `nsnet` (advanced audio package).
+   The log must say `AFE: loaded esp-sr models from the 'model' partition`.
+
 ### Screenshot
 
 `curl -o screen.jpg http://<device-ip>:8080/screenshot`. Only meaningful right
@@ -216,9 +208,8 @@ after a full-screen refresh (LVGL renders partial frames); the UI has a
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| Build fails on `partitions.csv` | ESPHome did not find the file. It ships in this repo; if you cloned the config by hand instead of using the `github://` package, copy `devices/waveshare-amoled-216/partitions.csv` next to your YAML, or set `partitions: /config/partitions.csv` in your `esp32:` block after copying it to `/config`. |
-| `AFE: 'model' partition present but empty/invalid` | The model blob is missing (or the factory image was flashed last). Write `srmodels.bin` at `0xD90000`. |
-| `AFE: no esp-sr models (no 'model' partition, no embedded blob)` | The board still has the default ESPHome partition table: the USB factory flash did not happen. |
+| `AFE: 'model' partition present but empty/invalid` | Only matters for [ESP-SR noise suppression](#esp-sr-noise-suppression). Write `srmodels.bin` at `0xD90000`, after the factory image. |
+| `AFE: no esp-sr models (no 'model' partition, no embedded blob)` | Normal with the standard partition table. Only [ESP-SR noise suppression](#esp-sr-noise-suppression) needs them. |
 | Wake word dead, display shows a red line | The wake word is muted (long press of PWRON toggles it). Check the `Wake Word` switch in HA, or press the power button briefly. |
 | Audio sounds slow / chipmunk after switching radio stations | Fixed by the bundled `resampler` component; make sure `external_components` was not stripped from the package. |
 | Device answers the API and then drops | Too many `esphome logs` clients against the board (24-socket pool). Keep one. |
@@ -232,8 +223,8 @@ devices/waveshare-amoled-216/
 ├── advanced-audio.yaml         optional tuning entities + diagnostics
 ├── apps/                       LVGL apps (radio, settings pages)
 ├── sounds/                     wake word / boot / timer prompts
-├── partitions.csv              6-partition table (2 MB model partition)
-├── srmodels.bin                ESP-SR models (NSNet2 + VADNet), 626 KB
+├── partitions.csv              optional table with a 2 MB model partition
+├── srmodels.bin                optional ESP-SR models (NSNet2 + VADNet), 626 KB
 └── scripts/                    flash-usb.sh, pack-models.sh, pack_model.py
 ```
 

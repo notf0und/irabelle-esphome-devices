@@ -5,6 +5,10 @@
 # which shrinks the OTA slots and adds the 2 MB `model` partition) and writes
 # the ESP-SR model blob into that partition.
 #
+# OPTIONAL: only ESP-SR's noise suppression needs this (see "ESP-SR noise suppression" in
+# docs/waveshare-amoled-216.md). A normal install uses ESPHome's own USB flash, and the
+# config must say `esp32: partitions: partitions.csv` for this script to run.
+#
 # Why USB: ESPHome's UI/OTA can flash bootloader / partition-table / app, but
 # never a data partition. The factory image ESPHome builds contains only a
 # 4-byte placeholder for `model` (that stub comes from the esp-sr component),
@@ -94,6 +98,11 @@ FLASH_ARGS="${BUILD_DIR}/flash_args"
 
 MODEL_OFFSET="$(awk -F, '/^[[:space:]]*model[[:space:]]*,/ {gsub(/[[:space:]]/,"",$4); print $4}' "${PARTITIONS_CSV}" | head -1)"
 MODEL_OFFSET="${MODEL_OFFSET:-0xD90000}"
+
+# Without the custom table, the model offset lies inside a firmware slot.
+grep -qa 'model' "${BUILD_DIR}/partition_table/partition-table.bin" 2>/dev/null || die \
+  "this build has no 'model' partition: add 'partitions: partitions.csv' under esp32: and compile again
+       (only needed for ESP-SR noise suppression; otherwise flash the factory image from ESPHome)"
 
 # --- image list: prefer the build's own flash_args --------------------------
 IMAGES=()   # alternating: offset path offset path ...

@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.2.0 — 2027-01-02
+
+**Before updating the Waveshare:** it now needs ESPHome 2026.12.3 or newer. No USB
+flash is needed. **Afterwards, set `AEC Gain` to 14 (in the advanced audio package) and
+`Stop Word Cutoff` to 0.15 once**: the board remembers the old values, and the new
+microphone settings are too quiet with the old gain.
+
+- **"Stop" works during the whole answer.** It used to be switched off about 8 seconds
+  into a long answer, and the stop command then went to the music player instead.
+- **"Stop" is heard over the speaker far more often**: the speaker no longer clips the
+  microphone (second microphone, 18 dB instead of 30 dB), a new echo canceller replaces
+  ESP-SR's by default, and a real "Stop" is no longer rejected by the voice check.
+- **Requests are not cut off** by words that sound like it ("tell me a story", "turn off
+  the light"). While you make a request, "Stop" cancels only when said on its own.
+- **Other sounds no longer interrupt an answer**: `Barge-in Level` is now 5000, off in
+  practice. Set it to 200 for the old behaviour.
+- esp-sr 3.0.0. `Audio Frontend` has a third option, `echo canceller`, the new default.
+- **No special partition table or model flash for new boards**: a normal USB install is
+  enough. Boards that have the old table keep it and need nothing. Only ESP-SR's noise
+  suppression still needs it, now an [optional extra](docs/waveshare-amoled-216.md#esp-sr-noise-suppression).
+- The wake word runs on the other CPU core, which leaves more room during answers.
+- `Stream` and `Mic Tap` ports no longer overwrite each other's stored value.
+- If you use speaker recognition, enrol the voices again: they sound different now.
+
 ## v1.1.0 — 2027-01-02
 
 **Before updating the Waveshare:** it now needs ESPHome 2026.11.1 or newer. No USB
